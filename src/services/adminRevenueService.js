@@ -158,7 +158,7 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
   // 1. Fetch completed and refunded purchases
   const { data: purchases, error: purErr } = await supabase
     .from('user_purchases')
-    .select('id, amount_paid, status, platform, payment_source, purchased_at, refunded_at');
+    .select('id, user_id, amount_paid, status, platform, payment_source, purchased_at, refunded_at');
 
   if (purErr) throwError(purErr.message, 400);
 
@@ -204,10 +204,13 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
   const platformFees = +((grossRevenue - gstAmount) * 0.15).toFixed(2);
   const netRevenue = +(grossRevenue - gstAmount - platformFees - refundedAmount).toFixed(2);
 
-  // 3. Distinct Paying Couples / Users
-  const payingUserIds = new Set(completedPurchases.map(p => p.user_id));
-  const totalPayingCouples = Math.max(1, payingUserIds.size);
-  const arppu = +(grossRevenue / totalPayingCouples).toFixed(2);
+  // 3. Distinct Paying Couples / Users (from both bundle purchases and paid subscriptions)
+  const payingUserIds = new Set([
+    ...completedPurchases.map(p => p.user_id).filter(Boolean),
+    ...paidActiveSubs.map(s => s.payer_id).filter(Boolean),
+  ]);
+  const totalPayingCouples = payingUserIds.size;
+  const arppu = totalPayingCouples > 0 ? +(grossRevenue / totalPayingCouples).toFixed(2) : 0;
 
   const totalTransactions = purchases ? purchases.length : 0;
   const refundRate = totalTransactions > 0 
