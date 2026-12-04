@@ -171,15 +171,34 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
   const platformFees = +(grossRevenue * 0.15).toFixed(2);
   const netRevenue = +(grossRevenue - platformFees - refundedAmount).toFixed(2);
 
-  // 2. Active Subscriptions & MRR
+  // 2. Active Subscriptions & MRR (exclude complimentary admin grants, use dynamic plan price)
   const { data: activeSubs, error: subErr } = await supabase
     .from('subscriptions')
     .select('id, room_id, status, payer_id, payment_source, started_at, ends_at')
     .eq('status', 'active');
 
+  let fallbackPlanPrice = 99;
+  try {
+    const { data: activePlan } = await supabase
+      .from('room_plans')
+      .select('price_inr')
+      .eq('is_active', true)
+      .order('price_inr', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (activePlan?.price_inr != null) {
+      fallbackPlanPrice = Number(activePlan.price_inr);
+    }
+  } catch (_) {}
+
+  const paidActiveSubs = (activeSubs || []).filter(
+    (s) => s.payment_source !== 'REVENUECAT_ADMIN_GRANT'
+  );
   const activeSubscriptionsCount = activeSubs ? activeSubs.length : 0;
-  // Normalized 30-day Season Pass price: ₹299
-  const mrr = activeSubscriptionsCount * 299;
+  const mrr = paidActiveSubs.reduce(
+    (sum, s) => sum + Number(s.amount_paid ?? s.price_inr ?? fallbackPlanPrice),
+    0
+  );
 
   // 3. Distinct Paying Couples / Users
   const payingUserIds = new Set(completedPurchases.map(p => p.user_id));
