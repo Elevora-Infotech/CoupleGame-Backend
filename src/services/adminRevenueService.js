@@ -165,11 +165,8 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
   const completedPurchases = (purchases || []).filter(p => p.status === 'completed');
   const refundedPurchases  = (purchases || []).filter(p => p.status === 'refunded');
 
-  const grossRevenue = completedPurchases.reduce((acc, p) => acc + Number(p.amount_paid || 0), 0);
+  const bundleGross = completedPurchases.reduce((acc, p) => acc + Number(p.amount_paid || 0), 0);
   const refundedAmount = refundedPurchases.reduce((acc, p) => acc + Number(p.amount_paid || 0), 0);
-  // Standard app store commission model (15% platform tier)
-  const platformFees = +(grossRevenue * 0.15).toFixed(2);
-  const netRevenue = +(grossRevenue - platformFees - refundedAmount).toFixed(2);
 
   // 2. Active Subscriptions & MRR (exclude complimentary admin grants, use dynamic plan price)
   const { data: activeSubs, error: subErr } = await supabase
@@ -199,6 +196,13 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
     (sum, s) => sum + Number(s.amount_paid ?? s.price_inr ?? fallbackPlanPrice),
     0
   );
+
+  // Combined Gross Revenue (Bundles + Paid Subscriptions)
+  const grossRevenue = +(bundleGross + mrr).toFixed(2);
+  // India Play Store / App Store actual deductions: 18% GST + 15% store commission
+  const gstAmount = +(grossRevenue - grossRevenue / 1.18).toFixed(2);
+  const platformFees = +((grossRevenue - gstAmount) * 0.15).toFixed(2);
+  const netRevenue = +(grossRevenue - gstAmount - platformFees - refundedAmount).toFixed(2);
 
   // 3. Distinct Paying Couples / Users
   const payingUserIds = new Set(completedPurchases.map(p => p.user_id));
