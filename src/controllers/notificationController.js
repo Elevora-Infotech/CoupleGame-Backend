@@ -46,11 +46,11 @@ const deleteNotification = async (req, res, next) => {
 // POST /api/v1/notifications/register-push-token
 const registerPushToken = async (req, res, next) => {
   try {
-    const { pushToken } = req.body;
-    if (!pushToken) {
-      return res.status(400).json({ status: 'error', message: 'pushToken is required' });
+    const { pushToken, fcmToken, platform } = req.body || {};
+    if (!pushToken && !fcmToken) {
+      return res.status(400).json({ status: 'error', message: 'pushToken or fcmToken is required' });
     }
-    await notifSvc.savePushToken(req.user.id, pushToken);
+    await notifSvc.savePushToken(req.user.id, { pushToken, fcmToken, platform });
     res.json({ status: 'success', message: 'Push token registered successfully.' });
   } catch (e) { next(e); }
 };
@@ -58,12 +58,12 @@ const registerPushToken = async (req, res, next) => {
 
 const unregisterPushToken = async (req, res, next) => {
   try {
-    const { pushToken } = req.body;
-    if (!pushToken) {
-      return res.status(400).json({ status: 'fail', message: 'pushToken is required' });
+    const { pushToken, fcmToken } = req.body || {};
+    if (!pushToken && !fcmToken) {
+      return res.status(400).json({ status: 'fail', message: 'pushToken or fcmToken is required' });
     }
 
-    await notifSvc.removePushToken(req.user.id, pushToken);
+    await notifSvc.removePushToken(req.user.id, pushToken, fcmToken);
     res.status(200).json({ status: 'success', message: 'Push token unregistered' });
   } catch (error) {
     next(error);
@@ -78,9 +78,10 @@ const sendTestNotification = async (req, res, next) => {
       'TEST_NOTIFICATION',
       title,
       body,
-      { test: true, timestamp: new Date().toISOString() }
+      { test: true, timestamp: new Date().toISOString() },
+      { awaitPush: true }
     );
-    res.status(200).json({ status: 'success', message: 'Test notification sent', data: notif });
+    res.status(200).json({ status: 'success', message: 'Test notification processed', data: notif });
   } catch (error) {
     next(error);
   }
