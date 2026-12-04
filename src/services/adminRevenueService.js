@@ -101,7 +101,7 @@ const getSubscriptionsLedger = async ({
         platform: partner.platform || 'ios',
         is_payer: false,
       } : null,
-      price_inr: 299,
+      price_inr: Number(sub.price_inr ?? sub.amount_paid ?? 99),
     };
   });
 
@@ -158,12 +158,11 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
   // 2. Active Subscriptions & MRR
   const { data: activeSubs, error: subErr } = await supabase
     .from('subscriptions')
-    .select('id, room_id, status, payer_id, payment_source, started_at, ends_at')
+    .select('id, room_id, status, payer_id, payment_source, started_at, ends_at, price_inr, amount_paid')
     .eq('status', 'active');
 
   const activeSubscriptionsCount = activeSubs ? activeSubs.length : 0;
-  // Normalized 30-day Season Pass price: ₹299
-  const mrr = activeSubscriptionsCount * 299;
+  const mrr = (activeSubs || []).reduce((sum, s) => sum + Number(s.price_inr ?? s.amount_paid ?? 99), 0);
 
   // 3. Distinct Paying Couples / Users
   const payingUserIds = new Set(completedPurchases.map(p => p.user_id));
