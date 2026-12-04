@@ -63,6 +63,21 @@ const getSubscriptionsLedger = async ({
     throwError(error.message, 400);
   }
 
+  // Fetch current active room plan price as dynamic fallback (instead of hardcoded 299)
+  let fallbackPlanPrice = 99;
+  try {
+    const { data: activePlan } = await supabase
+      .from('room_plans')
+      .select('price_inr')
+      .eq('is_active', true)
+      .order('price_inr', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (activePlan?.price_inr != null) {
+      fallbackPlanPrice = Number(activePlan.price_inr);
+    }
+  } catch (_) {}
+
   const now = Date.now();
 
   let formatted = (data || []).map((sub) => {
@@ -71,6 +86,7 @@ const getSubscriptionsLedger = async ({
     const partner = (room.host?.id === payer.id) ? room.partner : room.host;
     const endsAtTime = new Date(sub.ends_at).getTime();
     const daysRemaining = Math.max(0, Math.ceil((endsAtTime - now) / (1000 * 60 * 60 * 24)));
+    const dynamicPrice = Number(sub.amount_paid ?? sub.price_inr ?? fallbackPlanPrice);
 
     return {
       subscription_id: sub.id,
@@ -101,7 +117,7 @@ const getSubscriptionsLedger = async ({
         platform: partner.platform || 'ios',
         is_payer: false,
       } : null,
-      price_inr: Number(sub.price_inr ?? sub.amount_paid ?? 99),
+      price_inr: dynamicPrice,
     };
   });
 
@@ -158,11 +174,12 @@ const getRevenueMetrics = async ({ range = '30d' } = {}) => {
   // 2. Active Subscriptions & MRR
   const { data: activeSubs, error: subErr } = await supabase
     .from('subscriptions')
-    .select('id, room_id, status, payer_id, payment_source, started_at, ends_at, price_inr, amount_paid')
+    .select('id, room_id, status, payer_id, payment_source, started_at, ends_at')
     .eq('status', 'active');
 
   const activeSubscriptionsCount = activeSubs ? activeSubs.length : 0;
-  const mrr = (activeSubs || []).reduce((sum, s) => sum + Number(s.price_inr ?? s.amount_paid ?? 99), 0);
+  // Normalized 30-day Season Pass price: ₹299
+  const mrr = activeSubscriptionsCount * 299;
 
   // 3. Distinct Paying Couples / Users
   const payingUserIds = new Set(completedPurchases.map(p => p.user_id));
