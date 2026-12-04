@@ -100,6 +100,22 @@ const grantComplimentarySubscription = async (req, res, next) => {
   }
 };
 
+const getBundlePurchases = async (req, res, next) => {
+  try {
+    const { page, limit, status, platform, search } = req.query;
+    const result = await adminRevenueService.getBundlePurchases({
+      page,
+      limit,
+      status,
+      platform,
+      search,
+    });
+    res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getSubscriptionsLedger,
   getRevenueMetrics,
@@ -108,4 +124,5 @@ module.exports = {
   recordAdSpend,
   processAdminRefund,
   grantComplimentarySubscription,
+  getBundlePurchases,
 };

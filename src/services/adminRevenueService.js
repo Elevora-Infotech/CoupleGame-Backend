@@ -626,6 +626,92 @@ const grantComplimentarySubscription = async ({
   };
 };
 
+// ─────────────────────────────────────────────────────────────
+// 8. BUNDLE & PACK PURCHASES LEDGER (user_purchases)
+// ─────────────────────────────────────────────────────────────
+const getBundlePurchases = async ({
+  page = 1,
+  limit = 20,
+  status = '',
+  platform = '',
+  search = '',
+} = {}) => {
+  const p = Math.max(1, Number(page) || 1);
+  const l = Math.min(100, Math.max(1, Number(limit) || 20));
+  const offset = (p - 1) * l;
+
+  let query = supabase
+    .from('user_purchases')
+    .select('*', { count: 'exact' })
+    .order('purchased_at', { ascending: false })
+    .range(offset, offset + l - 1);
+
+  if (status) {
+    query = query.eq('status', status.toLowerCase());
+  }
+  if (platform) {
+    query = query.ilike('platform', `%${platform}%`);
+  }
+
+  const { data, count, error } = await query;
+  if (error) {
+    console.error('[AdminRevenueService] Bundle purchases error:', error.message);
+    throwError(error.message, 400);
+  }
+
+  const rows = data || [];
+  const userIds = [...new Set(rows.map((r) => r.user_id).filter(Boolean))];
+  const usersMap = {};
+  if (userIds.length > 0) {
+    const { data: usersData } = await supabase
+      .from('users')
+      .select('id, name, email, phone, phone_masked, platform')
+      .in('id', userIds);
+    (usersData || []).forEach((u) => {
+      usersMap[u.id] = u;
+    });
+  }
+
+  let formatted = rows.map((row) => {
+    const u = usersMap[row.user_id] || {};
+    return {
+      purchase_id: row.id,
+      user_id: row.user_id,
+      user_name: u.name || 'User',
+      user_email_masked: maskEmail(u.email),
+      product_id: row.store_product_id || row.product_id || row.bundle_id || row.pack_id || 'Bundle Pack',
+      bundle_name: row.bundle_name || row.pack_name || row.store_product_id || row.product_id || 'Bundle Pack',
+      amount_paid: Number(row.amount_paid || 0),
+      currency: row.currency || 'INR',
+      status: row.status || 'completed',
+      platform: row.platform || u.platform || 'android',
+      payment_source: row.payment_source || 'revenuecat',
+      purchased_at_ist: formatIST(row.purchased_at || row.created_at),
+      refunded_at_ist: row.refunded_at ? formatIST(row.refunded_at) : null,
+    };
+  });
+
+  if (search) {
+    const q = search.toLowerCase().trim();
+    formatted = formatted.filter(
+      (r) =>
+        (r.user_name || '').toLowerCase().includes(q) ||
+        (r.user_email_masked || '').toLowerCase().includes(q) ||
+        (r.bundle_name || '').toLowerCase().includes(q) ||
+        (r.product_id || '').toLowerCase().includes(q)
+    );
+  }
+
+  return {
+    purchases: formatted,
+    pagination: {
+      page: p,
+      limit: l,
+      total: count || formatted.length,
+    },
+  };
+};
+
 module.exports = {
   getSubscriptionsLedger,
   getRevenueMetrics,
@@ -634,4 +720,5 @@ module.exports = {
   recordAdSpend,
   processAdminRefund,
   grantComplimentarySubscription,
+  getBundlePurchases,
 };

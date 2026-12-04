@@ -16,6 +16,7 @@ router.use(adminProtect);
 
 // ── 1. Subscriptions & Couples Ledger ─────────────────────────────────────────
 router.get('/subscriptions', requireCategory(ACTION_CATEGORIES.READ_OPERATIONS), ctrl.getSubscriptionsLedger);
+router.get('/bundle-purchases', requireCategory(ACTION_CATEGORIES.READ_OPERATIONS), ctrl.getBundlePurchases);
 
 // ── 2. Revenue KPIs & Executive Analytics ─────────────────────────────────────
 router.get('/metrics', requireCategory(ACTION_CATEGORIES.READ_OPERATIONS), ctrl.getRevenueMetrics);
