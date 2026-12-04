@@ -166,10 +166,10 @@ const checkPartnerInactivity = async () => {
     try {
         const threshold = new Date(Date.now() - 48 * HOUR).toISOString();
 
-        // Find active rooms where one user hasn't done anything in 48h
+        // Find active rooms where partner hasn't done anything in 48h
         const { data: rooms } = await supabase
             .from('rooms')
-            .select('id, host_id, partner_id')
+            .select('id, host_id, partner_id, created_at, updated_at, paired_at')
             .eq('status', 'ACTIVE');
 
         for (const room of (rooms || [])) {
@@ -184,8 +184,18 @@ const checkPartnerInactivity = async () => {
                 .order('sent_at', { ascending: false })
                 .limit(1);
 
-            const lastActive = lastActivity?.[0]?.sent_at;
-            if (lastActive && lastActive > threshold) continue; // still active
+            const lastActive = lastActivity?.[0]?.sent_at || room.paired_at || room.updated_at || room.created_at;
+            if (!lastActive || lastActive > threshold) continue; // still active or newly joined
+
+            // Avoid spamming: skip if we already sent PARTNER_INACTIVE for this room in the last 48h
+            const { count: recentNotifCount } = await supabase
+                .from('notifications')
+                .select('*', { count: 'exact', head: true })
+                .eq('user_id', room.host_id)
+                .eq('type', 'PARTNER_INACTIVE')
+                .gte('created_at', threshold);
+
+            if (recentNotifCount > 0) continue;
 
             // Notify host about inactive partner
             await createNotification(
