@@ -702,8 +702,18 @@ const getBundlePurchases = async ({
     );
   }
 
+  const totalRevenue = formatted
+    .filter((r) => r.status === 'completed')
+    .reduce((sum, r) => sum + Number(r.amount_paid || 0), 0);
+
   return {
     purchases: formatted,
+    summary: {
+      total_count: count || formatted.length,
+      completed_count: formatted.filter((r) => r.status === 'completed').length,
+      refunded_count: formatted.filter((r) => r.status === 'refunded').length,
+      total_revenue: totalRevenue,
+    },
     pagination: {
       page: p,
       limit: l,
