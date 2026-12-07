@@ -333,8 +333,24 @@ const deliverRemotePush = async (userId, title, body, data = {}) => {
 // @param {object} data       - Extra context: { send_id, card_id, room_id, ... }
 // @param {object} options    - Optional flags: { awaitPush?: boolean }
 // ─────────────────────────────────────────────────────────────
+const recentNotifCache = new Map();
+const DEDUP_WINDOW_MS = 10000;
+
 const createNotification = async (userId, type, title, body, data = {}, options = {}) => {
   try {
+    const dedupKey = `${userId}:${type}:${title}:${body}`;
+    const lastSentAt = recentNotifCache.get(dedupKey);
+    if (lastSentAt && Date.now() - lastSentAt < DEDUP_WINDOW_MS) {
+      return null;
+    }
+    recentNotifCache.set(dedupKey, Date.now());
+    if (recentNotifCache.size > 500) {
+      const cutoff = Date.now() - DEDUP_WINDOW_MS;
+      for (const [k, ts] of recentNotifCache.entries()) {
+        if (ts < cutoff) recentNotifCache.delete(k);
+      }
+    }
+
     // 1. Persist to database
     const { data: notif, error } = await supabase
       .from('notifications')
