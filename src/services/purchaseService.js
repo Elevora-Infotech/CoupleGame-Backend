@@ -305,7 +305,7 @@ const mockBypassPurchase = async (userId, bundleId, planId) => {
     throwError(`Failed to create purchase record: ${purchaseErr.message}`, 500);
   }
 
-  const selectedCardIds = await selectCardsForUser(userId, bundleId, plan.card_count, roomId);
+  const selectedCardIds = await selectCardsForUser(userId, bundleId, plan.card_count, activeRoomId);
   
   if (selectedCardIds.length > 0) {
     const deckRows = selectedCardIds.map(cardId => ({
