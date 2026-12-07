@@ -24,6 +24,7 @@ router.patch('/cards/:id/toggle', requireCategory(ACTION_CATEGORIES.CONTENT_MANA
 
 // ── 2. Categories ──────────────────────────────────────────────
 router.get('/categories', requireCategory(ACTION_CATEGORIES.READ_OPERATIONS), ctrl.getCategories);
+router.post('/categories/upload-image', requireCategory(ACTION_CATEGORIES.CONTENT_MANAGEMENT), ctrl.uploadCategoryImage);
 router.put('/categories/:id', requireCategory(ACTION_CATEGORIES.CONTENT_MANAGEMENT), ctrl.updateCategory);
 
 // ── 3. Immutable Version Diffs (Part C6) ────────────────────────

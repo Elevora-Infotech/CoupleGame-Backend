@@ -158,6 +158,40 @@ const deleteCard = async (req, res, next) => {
   }
 };
 
+const { supabase } = require('../db/supabase');
+
+const uploadCategoryImage = async (req, res, next) => {
+  try {
+    const { filename, mimeType, base64 } = req.body;
+    if (!base64) {
+      return res.status(400).json({ status: 'error', message: 'Image data is required.' });
+    }
+    const cleanBase64 = base64.replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    const ext = (filename?.split('.').pop() || 'png').replace(/[^a-zA-Z0-9]/g, '');
+    const filePath = `categories/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const bucket = 'category-images';
+
+    await supabase.storage.createBucket(bucket, { public: true }).catch(() => {});
+
+    const { error: uploadErr } = await supabase.storage
+      .from(bucket)
+      .upload(filePath, buffer, {
+        contentType: mimeType || 'image/png',
+        upsert: true,
+      });
+
+    if (uploadErr) {
+      return res.status(400).json({ status: 'error', message: uploadErr.message });
+    }
+
+    const { data: pub } = supabase.storage.from(bucket).getPublicUrl(filePath);
+    res.status(200).json({ status: 'success', data: { icon_url: pub.publicUrl } });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getCardsCatalog,
   getCardById,
@@ -169,4 +203,5 @@ module.exports = {
   getCategories,
   updateCategory,
   getContentVersionDiffs,
+  uploadCategoryImage,
 };
