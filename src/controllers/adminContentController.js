@@ -186,16 +186,13 @@ const uploadCategoryImage = async (req, res, next) => {
     }
 
     const { data: pub } = supabase.storage.from(bucket).getPublicUrl(filePath);
-    const iconUrl = pub.publicUrl;
-
     if (categoryId) {
       await supabase
         .from('card_categories')
-        .update({ icon_url: iconUrl })
+        .update({ icon_url: pub.publicUrl })
         .eq('id', categoryId);
     }
-
-    res.status(200).json({ status: 'success', data: { icon_url: iconUrl } });
+    res.status(200).json({ status: 'success', data: { icon_url: pub.publicUrl } });
   } catch (err) {
     next(err);
   }
