@@ -162,7 +162,7 @@ const { supabase } = require('../db/supabase');
 
 const uploadCategoryImage = async (req, res, next) => {
   try {
-    const { filename, mimeType, base64 } = req.body;
+    const { filename, mimeType, base64, categoryId } = req.body;
     if (!base64) {
       return res.status(400).json({ status: 'error', message: 'Image data is required.' });
     }
@@ -186,7 +186,16 @@ const uploadCategoryImage = async (req, res, next) => {
     }
 
     const { data: pub } = supabase.storage.from(bucket).getPublicUrl(filePath);
-    res.status(200).json({ status: 'success', data: { icon_url: pub.publicUrl } });
+    const iconUrl = pub.publicUrl;
+
+    if (categoryId) {
+      await supabase
+        .from('card_categories')
+        .update({ icon_url: iconUrl })
+        .eq('id', categoryId);
+    }
+
+    res.status(200).json({ status: 'success', data: { icon_url: iconUrl } });
   } catch (err) {
     next(err);
   }
