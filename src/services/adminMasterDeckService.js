@@ -199,10 +199,14 @@ const getMasterDeckStats = async (deckId) => {
     .select('id', { count: 'exact', head: true })
     .eq('master_deck_id', deckId);
 
-  const { count: uniqueUsers } = await supabase
+  // Distinct users who received cards from this deck (PostgREST head:true counts all rows, not distinct)
+  const { data: userRows } = await supabase
     .from('user_card_deck')
-    .select('user_id', { count: 'exact', head: true })
-    .eq('master_deck_id', deckId);
+    .select('user_id')
+    .eq('master_deck_id', deckId)
+    .range(0, 49999);
+
+  const uniqueUsers = new Set((userRows || []).map(r => r.user_id).filter(Boolean)).size;
 
   // Pool size
   const { count: poolSize } = await supabase
