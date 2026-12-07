@@ -42,12 +42,12 @@ const shuffle = (arr) => {
 // 80/20 Card Selection Algorithm
 //
 // Rules:
-//   - 80% of cards must be NEW (user never received from this bundle)
-//   - 20% of cards can be OLD (user received before from this bundle)
-//   - Exception: if user owns ALL cards in bundle → full repeat allowed
-//   - Total returned is ALWAYS exactly cardCount
+//   - 100% UNIQUE CARDS: always select unseen/new cards first (no 80/20 repeat)
+//   - Exclude cards already in partner's deck for the same room (if roomId provided)
+//   - Only when user has exhausted ALL unseen cards in the bundle, allow repeat from old pool
+//   - Total returned is ALWAYS up to cardCount
 // ─────────────────────────────────────────────────────────────
-const selectCardsForUser = async (userId, bundleId, cardCount) => {
+const selectCardsForUser = async (userId, bundleId, cardCount, roomId = null) => {
   // STEP 1: All cards user ever received from THIS bundle (any purchase)
   const { data: ownedRows, error: ownedErr } = await supabase
     .from('user_card_deck')
@@ -57,6 +57,17 @@ const selectCardsForUser = async (userId, bundleId, cardCount) => {
 
   if (ownedErr) throwError('Failed to fetch user card history.', 500);
   const ownedSet = new Set((ownedRows || []).map(r => r.card_id));
+
+  // STEP 1b: If roomId is provided, exclude cards already in the partner's deck in the same room
+  const partnerCardSet = new Set();
+  if (roomId) {
+    const { data: partnerRows } = await supabase
+      .from('user_card_deck')
+      .select('card_id')
+      .eq('room_id', roomId)
+      .neq('user_id', userId);
+    (partnerRows || []).forEach(r => partnerCardSet.add(r.card_id));
+  }
 
   // STEP 2: Full pool of cards available in this bundle
   // Filter out cards that are inactive OR belong to inactive categories
@@ -75,36 +86,28 @@ const selectCardsForUser = async (userId, bundleId, cardCount) => {
 
   if (poolErr || !poolRows?.length) throwError('Bundle has no active cards to allocate.', 400);
 
-  // STEP 3: Classify into new vs old
+  // STEP 3: Classify into new vs old, and prioritize cards NOT held by partner in same room
   const newCards = poolRows.filter(bc => !ownedSet.has(bc.card_id));
   const oldCards = poolRows.filter(bc =>  ownedSet.has(bc.card_id));
 
-  // STEP 4: Exception — user exhausted ALL cards in this bundle
-  if (newCards.length === 0) {
-    // Full repeat mode — give all from old pool
-    return shuffle(oldCards).slice(0, cardCount).map(bc => bc.card_id);
-  }
+  const newNotPartner = shuffle(newCards.filter(bc => !partnerCardSet.has(bc.card_id)));
+  const newInPartner  = shuffle(newCards.filter(bc =>  partnerCardSet.has(bc.card_id)));
+  const oldNotPartner = shuffle(oldCards.filter(bc => !partnerCardSet.has(bc.card_id)));
+  const oldInPartner  = shuffle(oldCards.filter(bc =>  partnerCardSet.has(bc.card_id)));
 
-  // STEP 5: Fixed 80/20 split
-  const targetNew = Math.ceil(cardCount * 0.80); // e.g., 8 for N=10
-  const targetOld = cardCount - targetNew;        // e.g., 2 for N=10
+  // Priority order:
+  // 1) New cards not in partner's deck
+  // 2) New cards (even if in partner's deck, only if unique non-partner new cards ran out)
+  // 3) Old cards not in partner's deck (only when ALL new cards are exhausted)
+  // 4) Old cards in partner's deck (final fallback when pool is completely exhausted)
+  const orderedPool = [
+    ...newNotPartner,
+    ...newInPartner,
+    ...oldNotPartner,
+    ...oldInPartner,
+  ];
 
-  const shuffledNew = shuffle(newCards);
-  const shuffledOld = shuffle(oldCards);
-
-  const selectedNew = shuffledNew.slice(0, targetNew);
-  const selectedOld = shuffledOld.slice(0, Math.min(targetOld, shuffledOld.length));
-
-  let result = [...selectedNew, ...selectedOld];
-
-  // Edge case: not enough old cards → fill gap with extra new cards
-  if (result.length < cardCount) {
-    const gap   = cardCount - result.length;
-    const extra = shuffledNew.slice(targetNew, targetNew + gap);
-    result = [...result, ...extra];
-  }
-
-  return result.map(bc => bc.card_id);
+  return orderedPool.slice(0, cardCount).map(bc => bc.card_id);
 };
 
 
@@ -203,8 +206,8 @@ const processWebhookPurchase = async (webhookBody) => {
 
   if (purchaseErr) throwError('Failed to create purchase record.', 500);
 
-  // STEP 4: Run 80/20 card selection algorithm
-  const selectedCardIds = await selectCardsForUser(userId, bundleId, cardCount);
+  // STEP 4: Run 100% unique card selection algorithm (excluding partner's room cards)
+  const selectedCardIds = await selectCardsForUser(userId, bundleId, cardCount, roomId);
 
   if (!selectedCardIds.length) throwError('No cards could be selected.', 500);
 
@@ -302,7 +305,7 @@ const mockBypassPurchase = async (userId, bundleId, planId) => {
     throwError(`Failed to create purchase record: ${purchaseErr.message}`, 500);
   }
 
-  const selectedCardIds = await selectCardsForUser(userId, bundleId, plan.card_count);
+  const selectedCardIds = await selectCardsForUser(userId, bundleId, plan.card_count, roomId);
   
   if (selectedCardIds.length > 0) {
     const deckRows = selectedCardIds.map(cardId => ({

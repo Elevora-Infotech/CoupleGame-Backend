@@ -282,8 +282,8 @@ const grantCardsToUser = async ({ user_id, bundle_id, card_count, room_id, reaso
 
   if (purchaseErr) throwError('Failed to create grant record.', 500);
 
-  // Run 80/20 algorithm (same as real purchase)
-  const selectedCardIds = await selectCardsForUser(user_id, bundle_id, card_count);
+  // Run 100% unique card selection algorithm (excluding partner's room cards)
+  const selectedCardIds = await selectCardsForUser(user_id, bundle_id, card_count, room_id);
   if (!selectedCardIds.length) throwError('No cards available to grant.', 400);
 
   // Insert into deck — stamp room_id immediately (Option B)
