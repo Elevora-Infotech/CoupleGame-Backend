@@ -143,6 +143,7 @@ const sendFcmPushNotification = async (fcmToken, title, body, data = {}) => {
             default_vibrate_timings: true,
             notification_priority: 'PRIORITY_MAX',
             visibility: 'PUBLIC',
+            ...(data?.notification_id ? { tag: String(data.notification_id) } : {}),
           },
         },
         apns: {
@@ -334,7 +335,7 @@ const deliverRemotePush = async (userId, title, body, data = {}) => {
 // @param {object} options    - Optional flags: { awaitPush?: boolean }
 // ─────────────────────────────────────────────────────────────
 const recentNotifCache = new Map();
-const DEDUP_WINDOW_MS = 10000;
+const DEDUP_WINDOW_MS = 2000;
 
 const createNotification = async (userId, type, title, body, data = {}, options = {}) => {
   try {
