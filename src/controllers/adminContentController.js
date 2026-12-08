@@ -160,6 +160,8 @@ const deleteCard = async (req, res, next) => {
 
 const { supabase } = require('../db/supabase');
 
+const sharp = require('sharp');
+
 const uploadCategoryImage = async (req, res, next) => {
   try {
     const { filename, mimeType, base64, categoryId } = req.body;
@@ -167,8 +169,24 @@ const uploadCategoryImage = async (req, res, next) => {
       return res.status(400).json({ status: 'error', message: 'Image data is required.' });
     }
     const cleanBase64 = base64.replace(/^data:[^;]+;base64,/, '');
-    const buffer = Buffer.from(cleanBase64, 'base64');
-    const ext = (filename?.split('.').pop() || 'png').replace(/[^a-zA-Z0-9]/g, '');
+    const rawBuffer = Buffer.from(cleanBase64, 'base64');
+
+    // Compress to lightweight WebP (~60-150 KB) without visible quality loss
+    let uploadBuffer = rawBuffer;
+    let contentType = mimeType || 'image/png';
+    let ext = (filename?.split('.').pop() || 'png').replace(/[^a-zA-Z0-9]/g, '');
+    try {
+      uploadBuffer = await sharp(rawBuffer)
+        .rotate()
+        .resize(800, 800, { fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 84 })
+        .toBuffer();
+      contentType = 'image/webp';
+      ext = 'webp';
+    } catch (sharpErr) {
+      console.warn('[uploadCategoryImage] sharp fallback to raw buffer:', sharpErr.message);
+    }
+
     const filePath = `categories/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
     const bucket = 'category-images';
 
@@ -176,8 +194,8 @@ const uploadCategoryImage = async (req, res, next) => {
 
     const { error: uploadErr } = await supabase.storage
       .from(bucket)
-      .upload(filePath, buffer, {
-        contentType: mimeType || 'image/png',
+      .upload(filePath, uploadBuffer, {
+        contentType,
         upsert: true,
       });
 
