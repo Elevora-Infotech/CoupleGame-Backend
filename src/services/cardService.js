@@ -16,8 +16,7 @@ const getAllCards = async () => {
         id,
         name,
         theme_color,
-        icon_url,
-        image_url
+        icon_url
       )
     `)
     .eq('is_active', true)
