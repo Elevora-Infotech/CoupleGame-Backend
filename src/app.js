@@ -58,6 +58,7 @@ const adminRevenueRoutes     = require('./routes/adminRevenueRoutes');
 const adminContentRoutes     = require('./routes/adminContentRoutes');
 const adminIntelligenceRoutes = require('./routes/adminIntelligenceRoutes');
 const adminSettingsRoutes     = require('./routes/adminSettingsRoutes');
+const adminCouponRoutes       = require('./routes/adminCouponRoutes');
 
 // Setup Routes
 app.use('/api/v1/auth',            authRoutes);
@@ -87,6 +88,7 @@ app.use('/api/v1/admin/revenue',      adminRevenueRoutes);
 app.use('/api/v1/admin/content',      adminContentRoutes);
 app.use('/api/v1/admin/intelligence', adminIntelligenceRoutes);
 app.use('/api/v1/admin/settings',     adminSettingsRoutes);
+app.use('/api/v1/admin/coupons',      adminCouponRoutes);
 
 // ── Scheduled Notification Runner (every 60 seconds) ──────────────
 const { runScheduledNotifications, triggerAnniversaryNotifications } = require('./services/adminNotificationService');

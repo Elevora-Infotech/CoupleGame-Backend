@@ -8,6 +8,7 @@
 const express = require('express');
 const router = express.Router();
 const { getMembershipPlansAndFeatures } = require('../services/adminSettingsService');
+const couponController = require('../controllers/couponController');
 
 /**
  * @route   GET /api/v1/plans/membership
@@ -41,5 +42,7 @@ router.get('/membership', async (req, res, next) => {
     next(err);
   }
 });
+
+router.post('/validate-coupon', couponController.validateCoupon);
 
 module.exports = router;
