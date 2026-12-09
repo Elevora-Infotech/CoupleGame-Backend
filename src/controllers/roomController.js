@@ -1,6 +1,7 @@
 const roomService = require('../services/roomService');
 const { getIo } = require('../services/socketService');
 const { createNotification } = require('../services/notificationService');
+const coinWinStreaks = new Map(); // userId -> consecutive win count
 
 const createRoom = async (req, res, next) => {
     try {
@@ -87,18 +88,30 @@ const coinFlip = async (req, res, next) => {
             console.error('[Socket] emit coin_flip_result failed:', e.message);
         }
 
-        // Send push notification to the partner
-        if (partnerId) {
-            try {
-                await createNotification(
-                    partnerId,
-                    'COIN_TOSS',
-                    '🪙 Coin Toss!',
-                    `Your partner flipped the coin for: ${reason}`,
-                    { room_id: room.id, chosen_side: chosen_side.toUpperCase(), result }
-                );
-            } catch (err) {
-                console.error('[Push Notification] Failed to send coin toss notification:', err.message);
+        // Send v3.0 Coin Toss notifications: COIN_TOSS_INVITE, COIN_TOSS_WON, COIN_TOSS_LOST, COIN_TOSS_STREAK
+        const loserId = winnerId === req.user.id ? partnerId : req.user.id;
+        if (winnerId) {
+            coinWinStreaks.set(winnerId, (coinWinStreaks.get(winnerId) || 0) + 1);
+            if (loserId) coinWinStreaks.set(loserId, 0);
+            const winStreak = coinWinStreaks.get(winnerId);
+
+            if (partnerId) {
+                createNotification(partnerId, 'COIN_TOSS_INVITE', null, null, {
+                    room_id: room.id, reason: reason.trim(), chosen_side: chosen_side.toUpperCase(), result,
+                }).catch(() => {});
+            }
+            createNotification(winnerId, 'COIN_TOSS_WON', null, null, {
+                room_id: room.id, result, chosen_side: chosen_side.toUpperCase(),
+            }).catch(() => {});
+            if (loserId) {
+                createNotification(loserId, 'COIN_TOSS_LOST', null, null, {
+                    room_id: room.id, result, chosen_side: chosen_side.toUpperCase(),
+                }).catch(() => {});
+            }
+            if (winStreak >= 3 && winStreak % 3 === 0) {
+                createNotification(winnerId, 'COIN_TOSS_STREAK', null, null, {
+                    room_id: room.id, streak: winStreak,
+                }).catch(() => {});
             }
         }
         

@@ -99,12 +99,18 @@ const resolveLiftedBans = async (userId) => {
     .eq('ban_lifted_notified', false);
     
   if (expiredBans?.length) {
-    // Notify user
+    // Notify user: SEND_BAN_LIFTED + PENALTY_CLEARED
     await createNotification(
       userId,
       'SEND_BAN_LIFTED',
-      '✅ Ban Lifted',
-      'Your sending ban has been lifted. You can now send cards again.'
+      null,
+      null
+    );
+    await createNotification(
+      userId,
+      'PENALTY_CLEARED',
+      null,
+      null
     );
     
     // Mark as notified and inactive

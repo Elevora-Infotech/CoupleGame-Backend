@@ -84,8 +84,33 @@ const triggerAnniversaries = async (req, res, next) => {
   } catch (e) { next(e); }
 };
 
+// GET /admin/notifications/rules
+const getRules = async (req, res, next) => {
+  try {
+    const rules = await svc.getRules();
+    res.json({ status: 'success', data: { rules } });
+  } catch (e) { next(e); }
+};
+
+// PUT /admin/notifications/rules
+const updateRules = async (req, res, next) => {
+  try {
+    const rules = await svc.updateRules(req.body || {});
+    res.json({ status: 'success', message: 'Notification timelines & rules updated.', data: { rules } });
+  } catch (e) { next(e); }
+};
+
+// POST /admin/notifications/rules/reset
+const resetRules = async (req, res, next) => {
+  try {
+    const rules = await svc.resetRules();
+    res.json({ status: 'success', message: 'Notification rules reset to Spec v3.0 defaults.', data: { rules } });
+  } catch (e) { next(e); }
+};
+
 module.exports = {
   getTemplates, updateTemplate, toggleTemplate,
   sendManual, getScheduled, schedule, cancelScheduled,
   getStats, getLogs, triggerAnniversaries,
+  getRules, updateRules, resetRules,
 };

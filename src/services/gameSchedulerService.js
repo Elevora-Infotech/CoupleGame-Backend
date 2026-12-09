@@ -1,480 +1,861 @@
+'use strict';
 /**
- * scheduledNotificationService.js
- * Cron-based scheduled notification jobs.
- * These run on a timer to send: reminders, deadline warnings, streak alerts, recaps, etc.
- * 
- * Usage: Call startScheduledJobs() once when the server starts (in server.js).
+ * gameSchedulerService.js — Spec v3.0 Scheduler
+ * Runs:
+ *  - Every 1m: Quiet-hour queue flush (8:00 AM local), Daily Love Fact (12:30 PM), Evening Play Nudge (9:00 PM)
+ *  - Every 5m: Percentage Countdowns (T1 50/80/95%, T2 60/90%, T3 85% with 30m short-window spacing),
+ *              Card Reminders (max 3/card, 4h gap), Expired Dares & Expired Rooms
+ *  - Every 1h: Inactivity Recovery Nudge (Day 1/3/7, silent after Day 7), Partner Inactive
+ *  - Every 6h: Streaks, Completion Rate, Level Up, Partner Hit Milestone, Top Couples Tier, Monthly Journey
+ *  - Every 24h: Weekly Recap & Relationship Milestones
  */
 
 const { supabase } = require('../db/supabase');
-const { createNotification } = require('./notificationService');
+const {
+  createNotification,
+  flushQuietHourQueues,
+  getLocalTimeParts,
+  formatCountdownTimeLeft,
+} = require('./notificationService');
+const { getNotificationRules } = require('./notificationRulesService');
+const {
+  NOTIFICATION_CATALOG,
+  LOVE_FACTS,
+  EVENING_PLAY_GENERAL,
+  EVENING_PLAY_EVENT_OVERRIDES,
+  INACTIVITY_ANGLE_POOL,
+} = require('../constants/notificationCatalog');
 
-// ─── Helper: ms in common units ──────────────────────────────────────────────
-const HOUR = 60 * 60 * 1000;
-const DAY  = 24 * HOUR;
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 1. CARD_REMINDER — remind users about cards accepted but not completed (24h)
-// 2. CARD_DEADLINE_WARN — warn users 6h before card deadline
-// ─────────────────────────────────────────────────────────────────────────────
-const checkCardReminders = async () => {
-    try {
-        const now = new Date();
+// In-memory fired cache (also verified against recent DB notifications so restarts stay idempotent)
+const firedCountdownCache = new Map(); // `${type}:${entityId}` -> { steps: Set<number>, lastAt: number }
+let schedulerStarted = false;
 
-        // Cards IN_PROGRESS for more than 24 hours — send reminder to receiver
-        const reminderThreshold = new Date(now - 24 * HOUR).toISOString();
-        const { data: overdueCards } = await supabase
-            .from('room_card_sends')
-            .select('id, receiver_id, sender_id, room_id, accepted_at, cards(name), last_reminded_at')
-            .eq('status', 'IN_PROGRESS')
-            .lt('accepted_at', reminderThreshold);
+const getFiredRecord = async (type, entityId) => {
+  const cacheKey = `${type}:${entityId}`;
+  if (firedCountdownCache.has(cacheKey)) {
+    return firedCountdownCache.get(cacheKey);
+  }
+  const rec = { steps: new Set(), lastAt: 0 };
+  try {
+    const { data: rows } = await supabase
+      .from('notifications')
+      .select('data, created_at')
+      .eq('type', type)
+      .contains('data', { entity_id: String(entityId) })
+      .order('created_at', { ascending: true });
 
-        for (const card of (overdueCards || [])) {
-            // Don't spam: only remind once per 24h
-            if (card.last_reminded_at && (now - new Date(card.last_reminded_at)) < 24 * HOUR) continue;
+    (rows || []).forEach((r) => {
+      const pct = Number(r.data?.step_pct);
+      if (Number.isFinite(pct)) rec.steps.add(pct);
+      const ts = new Date(r.created_at).getTime();
+      if (ts > rec.lastAt) rec.lastAt = ts;
+    });
+  } catch {}
+  firedCountdownCache.set(cacheKey, rec);
+  if (firedCountdownCache.size > 4000) {
+    const firstKey = firedCountdownCache.keys().next().value;
+    if (firstKey) firedCountdownCache.delete(firstKey);
+  }
+  return rec;
+};
 
-            await createNotification(
-                card.receiver_id,
-                'CARD_REMINDER',
-                '⏰ Don\'t Forget Your Dare!',
-                `You still need to complete "${card.cards?.name || 'a dare card'}". Your partner is waiting!`,
-                { send_id: card.id, room_id: card.room_id }
-            );
+/**
+ * Evaluate percentage ladder for a single entity & fire due step if eligible.
+ */
+const evaluateCountdown = async ({
+  userId,
+  type,
+  entityId,
+  startTimeMs,
+  endTimeMs,
+  steps,
+  minSpacingMs,
+  extraData = {},
+}) => {
+  if (!userId || !entityId || !startTimeMs || !endTimeMs || endTimeMs <= startTimeMs) return false;
+  const nowMs = Date.now();
+  if (nowMs >= endTimeMs || nowMs < startTimeMs) return false;
 
-            // Update last_reminded_at to avoid spamming
-            await supabase.from('room_card_sends').update({ last_reminded_at: now.toISOString() }).eq('id', card.id);
-        }
+  const totalMs = endTimeMs - startTimeMs;
+  const elapsedPct = ((nowMs - startTimeMs) / totalMs) * 100;
+  const sortedSteps = [...steps].sort((a, b) => a - b);
+  const finalStep = sortedSteps[sortedSteps.length - 1];
+  const dueSteps = sortedSteps.filter((s) => elapsedPct >= s);
+  if (dueSteps.length === 0) return false;
 
-        // Cards with deadline within 6 hours — warn receiver
-        const deadlineWarnStart = new Date(now).toISOString();
-        const deadlineWarnEnd   = new Date(now + 6 * HOUR).toISOString();
-        const { data: deadlineCards } = await supabase
-            .from('room_card_sends')
-            .select('id, receiver_id, room_id, penalty_deadline, cards(name)')
-            .eq('status', 'IN_PROGRESS')
-            .not('penalty_deadline', 'is', null)
-            .gte('penalty_deadline', deadlineWarnStart)
-            .lte('penalty_deadline', deadlineWarnEnd);
+  const rec = await getFiredRecord(type, entityId);
+  const targetStep = dueSteps[dueSteps.length - 1];
+  if (rec.steps.has(targetStep)) return false;
 
-        for (const card of (deadlineCards || [])) {
-            await createNotification(
-                card.receiver_id,
-                'CARD_DEADLINE_WARN',
-                '⚠️ Dare Deadline Soon!',
-                `"${card.cards?.name || 'Your dare card'}" deadline is in less than 6 hours. Complete it now!`,
-                { send_id: card.id, room_id: card.room_id }
-            );
-        }
+  const isFinal = targetStep === finalStep;
+  // Short-window safeguard: skip intermediate step if too close to previous step, ALWAYS fire final step
+  if (!isFinal && rec.lastAt > 0 && (nowMs - rec.lastAt) < minSpacingMs) {
+    rec.steps.add(targetStep); // mark skipped so we don't re-evaluate it
+    return false;
+  }
 
-        // Expired IN_PROGRESS cards — notify both
-        const { data: expiredCards } = await supabase
-            .from('room_card_sends')
-            .select('id, sender_id, receiver_id, room_id, penalty_deadline, cards(name)')
-            .eq('status', 'IN_PROGRESS')
-            .not('penalty_deadline', 'is', null)
-            .lt('penalty_deadline', now.toISOString());
+  const def = NOTIFICATION_CATALOG[type];
+  const tpl = def?.templatesByPct?.[targetStep] || def?.phrases?.[0] || '{X} remaining';
+  const timeLeft = formatCountdownTimeLeft(endTimeMs - nowMs);
+  const body = tpl.replace(/\{X\}/g, timeLeft);
 
-        for (const card of (expiredCards || [])) {
-            // Mark as EXPIRED_FAILED
-            await supabase.from('room_card_sends').update({ status: 'PENALTY' }).eq('id', card.id);
+  await createNotification(
+    userId,
+    type,
+    def?.title || '⏰ Reminder',
+    body,
+    {
+      ...extraData,
+      entity_id: String(entityId),
+      step_pct: targetStep,
+      time_left: timeLeft,
+    },
+    { exactBody: true }
+  );
 
-            await createNotification(
-                card.sender_id,
-                'DARE_EXPIRED_FAILED',
-                '💀 Dare Expired!',
-                `"${card.cards?.name || 'Your dare card'}" expired without completion. Your partner failed the dare.`,
-                { send_id: card.id, room_id: card.room_id }
-            );
-            await createNotification(
-                card.receiver_id,
-                'DARE_EXPIRED_FAILED',
-                '💀 Dare Expired!',
-                `"${card.cards?.name || 'A dare card'}" expired because you didn't complete it in time.`,
-                { send_id: card.id, room_id: card.room_id }
-            );
-        }
-    } catch (err) {
-        console.error('[Scheduler] checkCardReminders error:', err.message);
-    }
+  dueSteps.forEach((s) => rec.steps.add(s));
+  rec.lastAt = nowMs;
+  return true;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3. ROOM_EXPIRING_SOON — warn users 24h before room expires
-// 4. ROOM_EXPIRED — notify when room has expired
+// 1. Daily Anchors (12:30 PM Love Fact + 9:00 PM Evening Play Nudge) & Quiet Flush
 // ─────────────────────────────────────────────────────────────────────────────
-const checkRoomExpiry = async () => {
-    try {
-        const now = new Date();
+const runDailyEngagementTick = async () => {
+  try {
+    await flushQuietHourQueues();
 
-        // Rooms expiring within 24 hours
-        const soonStart = now.toISOString();
-        const soonEnd   = new Date(now + 24 * HOUR).toISOString();
+    const rules = await getNotificationRules();
+    if (!rules.daily_love_fact_enabled && !rules.evening_play_nudge_enabled) return;
 
-        const { data: soonRooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id, expires_at, expiry_warned_at')
-            .eq('status', 'ACTIVE')
-            .gte('expires_at', soonStart)
-            .lte('expires_at', soonEnd);
+    const { data: profiles } = await supabase
+      .from('profiles')
+      .select('id, preferences');
 
-        for (const room of (soonRooms || [])) {
-            if (room.expiry_warned_at) continue; // already warned
+    if (!profiles?.length) return;
 
-            const notifyIds = [room.host_id, room.partner_id].filter(Boolean);
-            for (const userId of notifyIds) {
-                await createNotification(
-                    userId,
-                    'ROOM_EXPIRING_SOON',
-                    '⏳ Room Expiring Soon!',
-                    'Your game room expires in less than 24 hours. Make the most of it!',
-                    { room_id: room.id }
-                );
-            }
-            await supabase.from('rooms').update({ expiry_warned_at: now.toISOString() }).eq('id', room.id);
+    const now = new Date();
+    const todayStart = new Date(Date.now() - 24 * HOUR).toISOString();
+
+    // Preload today's card activity per room for smart Evening Nudge overrides
+    const { data: activeRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id')
+      .eq('status', 'ACTIVE');
+
+    const partnerByUser = new Map();
+    const roomByUser = new Map();
+    (activeRooms || []).forEach((r) => {
+      if (r.host_id && r.partner_id) {
+        partnerByUser.set(r.host_id, r.partner_id);
+        partnerByUser.set(r.partner_id, r.host_id);
+        roomByUser.set(r.host_id, r.id);
+        roomByUser.set(r.partner_id, r.id);
+      }
+    });
+
+    const { data: recentSends } = await supabase
+      .from('room_card_sends')
+      .select('sender_id, receiver_id, sent_at, accepted_at, completed_by_receiver_at, seen_at')
+      .gte('sent_at', todayStart);
+
+    const activeActorsToday = new Set();
+    (recentSends || []).forEach((s) => {
+      if (s.sender_id) activeActorsToday.add(s.sender_id);
+      if (s.accepted_at || s.completed_by_receiver_at || s.seen_at) activeActorsToday.add(s.receiver_id);
+    });
+
+    for (const p of profiles) {
+      let prefs = p.preferences || {};
+      if (typeof prefs === 'string') {
+        try { prefs = JSON.parse(prefs); } catch { prefs = {}; }
+      }
+      if (!prefs?.push_token && !prefs?.fcm_token) continue;
+      if (prefs?.notifications === false) continue;
+
+      const tz = prefs?.timezone || rules.default_timezone || 'Asia/Kolkata';
+      const local = getLocalTimeParts(tz, now);
+      let prefsChanged = false;
+      const nextPrefs = { ...prefs };
+
+      // ── System 1: Daily Love Fact (12:30 PM local) ──────────────
+      if (rules.daily_love_fact_enabled) {
+        const dueLoveFact =
+          local.hour > rules.daily_love_fact_hour ||
+          (local.hour === rules.daily_love_fact_hour && local.minute >= rules.daily_love_fact_minute);
+
+        if (dueLoveFact && nextPrefs.last_love_fact_date !== local.dateStr) {
+          const prevIdx = Number.isInteger(nextPrefs.last_love_fact_idx) ? nextPrefs.last_love_fact_idx : -1;
+          const nextIdx = (prevIdx + 1) % LOVE_FACTS.length;
+          const factBody = LOVE_FACTS[nextIdx];
+
+          await createNotification(
+            p.id,
+            'DAILY_LOVE_FACT',
+            '💫 Daily Love Fact',
+            factBody,
+            { fact_index: nextIdx, date: local.dateStr, route: 'Main' },
+            { exactBody: true, skipQuietHours: false }
+          );
+
+          nextPrefs.last_love_fact_idx = nextIdx;
+          nextPrefs.last_love_fact_date = local.dateStr;
+          prefsChanged = true;
         }
+      }
 
-        // Rooms that just expired (status=ACTIVE but expires_at in past)
-        const { data: expiredRooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id')
-            .eq('status', 'ACTIVE')
-            .lt('expires_at', now.toISOString());
+      // ── System 2: Evening Play Nudge (9:00 PM local) ────────────
+      if (rules.evening_play_nudge_enabled) {
+        const dueEvening =
+          local.hour > rules.evening_play_nudge_hour ||
+          (local.hour === rules.evening_play_nudge_hour && local.minute >= rules.evening_play_nudge_minute);
 
-        for (const room of (expiredRooms || [])) {
-            await supabase.from('rooms').update({ status: 'EXPIRED' }).eq('id', room.id);
+        if (dueEvening && nextPrefs.last_evening_nudge_date !== local.dateStr) {
+          const partnerId = partnerByUser.get(p.id);
+          const partnerPlayedToday = partnerId && activeActorsToday.has(partnerId);
 
-            const notifyIds = [room.host_id, room.partner_id].filter(Boolean);
-            for (const userId of notifyIds) {
-                await createNotification(
-                    userId,
-                    'ROOM_EXPIRED',
-                    '⌛ Room Expired',
-                    'Your game room has expired. Start a new room to continue playing!',
-                    { room_id: room.id }
-                );
-            }
+          let nudgeBody;
+          let isOverride = false;
+          if (partnerPlayedToday && EVENING_PLAY_EVENT_OVERRIDES.length > 0) {
+            const ovIdx = Math.floor(Math.random() * EVENING_PLAY_EVENT_OVERRIDES.length);
+            nudgeBody = EVENING_PLAY_EVENT_OVERRIDES[ovIdx];
+            isOverride = true;
+          } else {
+            const recentIdxs = Array.isArray(nextPrefs.recent_evening_nudge_idxs)
+              ? nextPrefs.recent_evening_nudge_idxs.slice(-Math.min(EVENING_PLAY_GENERAL.length - 1, rules.evening_nudge_no_repeat_days))
+              : [];
+            const candidates = EVENING_PLAY_GENERAL.map((_, i) => i).filter((i) => !recentIdxs.includes(i));
+            const poolIdxs = candidates.length > 0 ? candidates : EVENING_PLAY_GENERAL.map((_, i) => i);
+            const chosenIdx = poolIdxs[Math.floor(Math.random() * poolIdxs.length)];
+            nudgeBody = EVENING_PLAY_GENERAL[chosenIdx];
+            nextPrefs.recent_evening_nudge_idxs = [...recentIdxs, chosenIdx];
+          }
+
+          await createNotification(
+            p.id,
+            'EVENING_PLAY_NUDGE',
+            '🌙 Evening Playtime',
+            nudgeBody,
+            {
+              room_id: roomByUser.get(p.id) || null,
+              partner_played_today: Boolean(isOverride),
+              date: local.dateStr,
+              route: 'Main',
+            },
+            { exactBody: true }
+          );
+
+          nextPrefs.last_evening_nudge_date = local.dateStr;
+          prefsChanged = true;
         }
-    } catch (err) {
-        console.error('[Scheduler] checkRoomExpiry error:', err.message);
+      }
+
+      if (prefsChanged) {
+        await supabase.from('profiles').update({ preferences: nextPrefs }).eq('id', p.id);
+      }
     }
+  } catch (err) {
+    console.error('[Scheduler] runDailyEngagementTick error:', err.message);
+  }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 5. PARTNER_INACTIVE — notify when partner has been inactive for 48h
+// 2. Countdowns + Card Reminders + Expiry Sweep (Every 5 minutes)
 // ─────────────────────────────────────────────────────────────────────────────
-const checkPartnerInactivity = async () => {
-    try {
-        const threshold = new Date(Date.now() - 48 * HOUR).toISOString();
+const checkCountdownsAndExpiry = async () => {
+  try {
+    const rules = await getNotificationRules();
+    const now = new Date();
+    const nowMs = now.getTime();
+    const minSpacingMs = (rules.countdown_min_spacing_minutes || 30) * MINUTE;
+    const t1 = rules.countdown_t1_steps || [50, 80, 95];
+    const t2 = rules.countdown_t2_steps || [60, 90];
+    const t3 = rules.countdown_t3_steps || [85];
 
-        // Find active rooms where partner hasn't done anything in 48h
-        const { data: rooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id, created_at, updated_at, paired_at')
-            .eq('status', 'ACTIVE');
+    // Fetch active sends across SENT, WAITING, IN_PROGRESS, COMPLETED_BY_RECEIVER
+    const { data: activeSends } = await supabase
+      .from('room_card_sends')
+      .select('id, room_id, sender_id, receiver_id, status, sent_at, accepted_at, completed_by_receiver_at, respond_deadline, penalty_deadline, reminder_count, reminder_sent_at, cards(name)')
+      .in('status', ['SENT', 'WAITING', 'IN_PROGRESS', 'COMPLETED_BY_RECEIVER']);
 
-        for (const room of (rooms || [])) {
-            if (!room.partner_id) continue;
+    for (const send of (activeSends || [])) {
+      const sentMs = new Date(send.sent_at).getTime();
 
-            // Check last card send activity
-            const { data: lastActivity } = await supabase
-                .from('room_card_sends')
-                .select('sent_at')
-                .or(`sender_id.eq.${room.partner_id},receiver_id.eq.${room.partner_id}`)
-                .eq('room_id', room.id)
-                .order('sent_at', { ascending: false })
-                .limit(1);
+      if (send.status === 'SENT' || send.status === 'WAITING') {
+        const acceptEndMs = send.respond_deadline
+          ? new Date(send.respond_deadline).getTime()
+          : sentMs + (rules.card_accept_window_hours || 24) * HOUR;
 
-            const lastActive = lastActivity?.[0]?.sent_at || room.paired_at || room.updated_at || room.created_at;
-            if (!lastActive || lastActive > threshold) continue; // still active or newly joined
+        await evaluateCountdown({
+          userId: send.receiver_id,
+          type: 'COUNTDOWN_ACCEPT',
+          entityId: send.id,
+          startTimeMs: sentMs,
+          endTimeMs: acceptEndMs,
+          steps: t1,
+          minSpacingMs,
+          extraData: { send_id: send.id, room_id: send.room_id },
+        });
 
-            // Avoid spamming: skip if we already sent PARTNER_INACTIVE for this room in the last 48h
-            const { count: recentNotifCount } = await supabase
-                .from('notifications')
-                .select('*', { count: 'exact', head: true })
-                .eq('user_id', room.host_id)
-                .eq('type', 'PARTNER_INACTIVE')
-                .gte('created_at', threshold);
+        // Deflect countdown (Tier 2: 60%, 90%)
+        const deflectEndMs = sentMs + (rules.card_deflect_window_hours || 24) * HOUR;
+        await evaluateCountdown({
+          userId: send.receiver_id,
+          type: 'COUNTDOWN_DEFLECT',
+          entityId: send.id,
+          startTimeMs: sentMs,
+          endTimeMs: deflectEndMs,
+          steps: t2,
+          minSpacingMs,
+          extraData: { send_id: send.id, room_id: send.room_id },
+        });
+      }
 
-            if (recentNotifCount > 0) continue;
+      if (send.status === 'IN_PROGRESS') {
+        const startMs = send.accepted_at ? new Date(send.accepted_at).getTime() : sentMs;
+        const completeEndMs = send.penalty_deadline
+          ? new Date(send.penalty_deadline).getTime()
+          : startMs + (rules.card_complete_window_hours || 48) * HOUR;
 
-            // Notify host about inactive partner
-            await createNotification(
-                room.host_id,
-                'PARTNER_INACTIVE',
-                '😴 Partner Inactive',
-                'Your partner hasn\'t been active in 48 hours. Send them a nudge!',
-                { room_id: room.id }
-            );
+        // Check expiration -> DARE_EXPIRED_FAILED
+        if (nowMs >= completeEndMs) {
+          await supabase
+            .from('room_card_sends')
+            .update({ status: 'PENALTY', penalty_triggered_at: now.toISOString() })
+            .eq('id', send.id);
+
+          await Promise.allSettled([
+            createNotification(send.sender_id, 'DARE_EXPIRED_FAILED', null, null, { send_id: send.id, room_id: send.room_id }),
+            createNotification(send.receiver_id, 'DARE_EXPIRED_FAILED', null, null, { send_id: send.id, room_id: send.room_id }),
+          ]);
+          continue;
         }
-    } catch (err) {
-        console.error('[Scheduler] checkPartnerInactivity error:', err.message);
+
+        // COUNTDOWN_COMPLETE (Tier 1: 50/80/95%)
+        await evaluateCountdown({
+          userId: send.receiver_id,
+          type: 'COUNTDOWN_COMPLETE',
+          entityId: send.id,
+          startTimeMs: startMs,
+          endTimeMs: completeEndMs,
+          steps: t1,
+          minSpacingMs,
+          extraData: { send_id: send.id, room_id: send.room_id },
+        });
+
+        // Gentle CARD_REMINDER (max 3 per card, >= 4h apart)
+        const maxRem = rules.card_reminder_max_per_card || 3;
+        const remGapMs = (rules.card_reminder_gap_hours || 4) * HOUR;
+        const lastRemMs = send.reminder_sent_at ? new Date(send.reminder_sent_at).getTime() : startMs;
+        if ((send.reminder_count || 0) < maxRem && (nowMs - lastRemMs) >= remGapMs) {
+          const res = await createNotification(
+            send.receiver_id,
+            'CARD_REMINDER',
+            null,
+            null,
+            { send_id: send.id, room_id: send.room_id }
+          );
+          if (res) {
+            await supabase
+              .from('room_card_sends')
+              .update({ reminder_sent_at: now.toISOString(), reminder_count: (send.reminder_count || 0) + 1 })
+              .eq('id', send.id);
+          }
+        }
+      }
+
+      if (send.status === 'COMPLETED_BY_RECEIVER' && send.completed_by_receiver_at) {
+        const compMs = new Date(send.completed_by_receiver_at).getTime();
+        const confirmEndMs = compMs + (rules.card_confirm_window_hours || 24) * HOUR;
+        await evaluateCountdown({
+          userId: send.sender_id,
+          type: 'COUNTDOWN_CONFIRM',
+          entityId: send.id,
+          startTimeMs: compMs,
+          endTimeMs: confirmEndMs,
+          steps: t2,
+          minSpacingMs,
+          extraData: { send_id: send.id, room_id: send.room_id },
+        });
+      }
     }
+
+    // Active Rooms -> COUNTDOWN_ROOM (T1) & Expired -> ROOM_EXPIRED
+    const { data: activeRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id, created_at, expires_at')
+      .eq('status', 'ACTIVE');
+
+    for (const room of (activeRooms || [])) {
+      if (!room.expires_at) continue;
+      const roomEndMs = new Date(room.expires_at).getTime();
+      const roomStartMs = new Date(room.created_at).getTime();
+
+      if (nowMs >= roomEndMs) {
+        await supabase.from('rooms').update({ status: 'EXPIRED' }).eq('id', room.id);
+        for (const uid of [room.host_id, room.partner_id].filter(Boolean)) {
+          await createNotification(uid, 'ROOM_EXPIRED', null, null, { room_id: room.id });
+        }
+        continue;
+      }
+
+      for (const uid of [room.host_id, room.partner_id].filter(Boolean)) {
+        await evaluateCountdown({
+          userId: uid,
+          type: 'COUNTDOWN_ROOM',
+          entityId: `${room.id}:${uid}`,
+          startTimeMs: roomStartMs,
+          endTimeMs: roomEndMs,
+          steps: t1,
+          minSpacingMs,
+          extraData: { room_id: room.id },
+        });
+      }
+    }
+
+    // Waiting Rooms -> COUNTDOWN_JOIN (T2)
+    const { data: waitingRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, code, created_at')
+      .eq('status', 'WAITING');
+
+    for (const wRoom of (waitingRooms || [])) {
+      const startMs = new Date(wRoom.created_at).getTime();
+      const endMs = startMs + (rules.partner_join_window_hours || 48) * HOUR;
+      await evaluateCountdown({
+        userId: wRoom.host_id,
+        type: 'COUNTDOWN_JOIN',
+        entityId: wRoom.id,
+        startTimeMs: startMs,
+        endTimeMs: endMs,
+        steps: t2,
+        minSpacingMs,
+        extraData: { room_id: wRoom.id, code: wRoom.code },
+      });
+    }
+
+    // Active Send Bans -> COUNTDOWN_BAN_LIFT (T3: 85%)
+    const { data: activeBans } = await supabase
+      .from('user_send_bans')
+      .select('id, user_id, room_id, created_at, banned_until')
+      .eq('is_active', true);
+
+    for (const ban of (activeBans || [])) {
+      if (!ban.banned_until) continue;
+      await evaluateCountdown({
+        userId: ban.user_id,
+        type: 'COUNTDOWN_BAN_LIFT',
+        entityId: ban.id,
+        startTimeMs: new Date(ban.created_at).getTime(),
+        endTimeMs: new Date(ban.banned_until).getTime(),
+        steps: t3,
+        minSpacingMs,
+        extraData: { room_id: ban.room_id, banned_until: ban.banned_until },
+      });
+    }
+  } catch (err) {
+    console.error('[Scheduler] checkCountdownsAndExpiry error:', err.message);
+  }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 6. DAILY_STREAK_MILESTONE / STREAK_AT_RISK / STREAK_LOST
+// 3. Inactivity Recovery Nudge (Day 1 / Day 3 / Day 7, then silent) + Partner Quiet
+// ─────────────────────────────────────────────────────────────────────────────
+const checkInactivityNudges = async () => {
+  try {
+    const rules = await getNotificationRules();
+    if (!rules.inactivity_enabled) return;
+    const escalationDays = [...(rules.inactivity_days || [1, 3, 7])].sort((a, b) => a - b);
+    const maxDay = escalationDays[escalationDays.length - 1] || 7;
+
+    const { data: rooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id, created_at, updated_at, paired_at')
+      .eq('status', 'ACTIVE');
+
+    for (const room of (rooms || [])) {
+      if (!room.partner_id) continue;
+
+      for (const userId of [room.host_id, room.partner_id]) {
+        // Idle timer resets whenever user sends OR completes a card
+        const [{ data: lastSent }, { data: lastDone }] = await Promise.all([
+          supabase.from('room_card_sends').select('sent_at').eq('room_id', room.id).eq('sender_id', userId).order('sent_at', { ascending: false }).limit(1),
+          supabase.from('room_card_sends').select('completed_by_receiver_at').eq('room_id', room.id).eq('receiver_id', userId).not('completed_by_receiver_at', 'is', null).order('completed_by_receiver_at', { ascending: false }).limit(1),
+        ]);
+
+        const latestActivityIso = [
+          lastSent?.[0]?.sent_at,
+          lastDone?.[0]?.completed_by_receiver_at,
+          room.paired_at,
+          room.created_at,
+        ].filter(Boolean).sort().pop();
+
+        if (!latestActivityIso) continue;
+        const idleDays = Math.floor((Date.now() - new Date(latestActivityIso).getTime()) / DAY);
+        if (idleDays < escalationDays[0] || idleDays > maxDay) continue;
+
+        // Match highest escalation milestone reached (e.g. Day 1, Day 3, Day 7)
+        const matchedStep = [...escalationDays].reverse().find((d) => idleDays >= d);
+        if (!matchedStep) continue;
+
+        // Deduplicate: have we already fired this escalation step since latestActivityIso?
+        const { data: priorNudges } = await supabase
+          .from('notifications')
+          .select('data')
+          .eq('user_id', userId)
+          .eq('type', 'INACTIVITY_NUDGE')
+          .gte('created_at', latestActivityIso);
+
+        const alreadyFiredSteps = new Set((priorNudges || []).map((n) => Number(n.data?.inactivity_day)));
+        if (alreadyFiredSteps.has(matchedStep)) continue;
+
+        let bodyText;
+        if (matchedStep <= 1) bodyText = 'Your partner is waiting on you 💭';
+        else if (matchedStep <= 3) bodyText = "It's been a few days… send a little something 💕";
+        else bodyText = 'Your partner really misses you 💔 — one card brings you back';
+
+        // Mix rotating angle on subsequent nudges
+        if ((priorNudges || []).length > 0 && Math.random() < 0.5) {
+          bodyText = INACTIVITY_ANGLE_POOL[(priorNudges.length) % INACTIVITY_ANGLE_POOL.length];
+        }
+
+        await createNotification(
+          userId,
+          'INACTIVITY_NUDGE',
+          '💭 Miss Playing Together?',
+          bodyText,
+          { room_id: room.id, inactivity_day: matchedStep },
+          { exactBody: true }
+        );
+      }
+
+      // Partner inactive notification to host (if partner idle >= 48h)
+      const threshold48h = new Date(Date.now() - 48 * HOUR).toISOString();
+      const { data: partnerAct } = await supabase
+        .from('room_card_sends')
+        .select('sent_at')
+        .or(`sender_id.eq.${room.partner_id},receiver_id.eq.${room.partner_id}`)
+        .eq('room_id', room.id)
+        .order('sent_at', { ascending: false })
+        .limit(1);
+
+      const pLast = partnerAct?.[0]?.sent_at || room.paired_at || room.updated_at || room.created_at;
+      if (pLast && pLast <= threshold48h) {
+        const { count: recentCount } = await supabase
+          .from('notifications')
+          .select('*', { count: 'exact', head: true })
+          .eq('user_id', room.host_id)
+          .eq('type', 'PARTNER_INACTIVE')
+          .gte('created_at', threshold48h);
+
+        if (!recentCount) {
+          await createNotification(room.host_id, 'PARTNER_INACTIVE', null, null, { room_id: room.id });
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[Scheduler] checkInactivityNudges error:', err.message);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Streaks + Streak Countdown + Milestones + Level Up + Weekly Recap
 // ─────────────────────────────────────────────────────────────────────────────
 const checkStreaks = async () => {
-    try {
-        const now = new Date();
-        const yesterday = new Date(now - DAY).toISOString();
-        const twoDaysAgo = new Date(now - 2 * DAY).toISOString();
+  try {
+    const rules = await getNotificationRules();
+    const now = new Date();
+    const yesterday = new Date(now - DAY).toISOString();
+    const twoDaysAgo = new Date(now - 2 * DAY).toISOString();
 
-        // Get all active users in active rooms
-        const { data: activeRooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id')
-            .eq('status', 'ACTIVE');
+    const { data: activeRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id')
+      .eq('status', 'ACTIVE');
 
-        for (const room of (activeRooms || [])) {
-            const userIds = [room.host_id, room.partner_id].filter(Boolean);
+    for (const room of (activeRooms || [])) {
+      const userIds = [room.host_id, room.partner_id].filter(Boolean);
 
-            for (const userId of userIds) {
-                // Count cards completed today
-                const { count: todayCount } = await supabase
-                    .from('room_card_sends')
-                    .select('*', { count: 'exact', head: true })
-                    .eq('room_id', room.id)
-                    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-                    .eq('status', 'CONFIRMED')
-                    .gte('completed_at', yesterday);
+      for (const userId of userIds) {
+        const { count: todayCount } = await supabase
+          .from('room_card_sends')
+          .select('*', { count: 'exact', head: true })
+          .eq('room_id', room.id)
+          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
+          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .gte('confirmed_at', yesterday);
 
-                // Count cards completed yesterday
-                const { count: yesterdayCount } = await supabase
-                    .from('room_card_sends')
-                    .select('*', { count: 'exact', head: true })
-                    .eq('room_id', room.id)
-                    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-                    .eq('status', 'CONFIRMED')
-                    .gte('completed_at', twoDaysAgo)
-                    .lt('completed_at', yesterday);
+        const { count: yesterdayCount } = await supabase
+          .from('room_card_sends')
+          .select('*', { count: 'exact', head: true })
+          .eq('room_id', room.id)
+          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
+          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .gte('confirmed_at', twoDaysAgo)
+          .lt('confirmed_at', yesterday);
 
-                // Streak milestone: completed at least 1 dare today and yesterday
-                if (todayCount >= 1 && yesterdayCount >= 1) {
-                    // Get current streak from profile
-                    const { data: profile } = await supabase
-                        .from('profiles')
-                        .select('streak_days')
-                        .eq('id', userId)
-                        .single();
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('streak_days, preferences')
+          .eq('id', userId)
+          .single();
 
-                    const streakDays = (profile?.streak_days || 0) + 1;
-                    await supabase.from('profiles').update({ streak_days: streakDays }).eq('id', userId);
+        if (todayCount >= 1 && yesterdayCount >= 1) {
+          const streakDays = (profile?.streak_days || 0) + 1;
+          await supabase.from('profiles').update({ streak_days: streakDays }).eq('id', userId);
 
-                    if (streakDays % 7 === 0) { // milestone every 7 days
-                        await createNotification(userId, 'DAILY_STREAK_MILESTONE',
-                            `🔥 ${streakDays} Day Streak!`,
-                            `Amazing! You've maintained a ${streakDays}-day dare streak. Keep it up!`,
-                            { room_id: room.id, streak_days: streakDays }
-                        );
-                    }
-                }
-
-                // Streak at risk: yesterday had activity but today none yet
-                if (yesterdayCount >= 1 && todayCount === 0) {
-                    await createNotification(userId, 'STREAK_AT_RISK',
-                        '⚡ Streak at Risk!',
-                        'You haven\'t completed a dare today. Your streak is about to break!',
-                        { room_id: room.id }
-                    );
-                }
-
-                // Streak lost: 2 days ago had activity, yesterday none, today none
-                const { count: twoDaysCount } = await supabase
-                    .from('room_card_sends')
-                    .select('*', { count: 'exact', head: true })
-                    .eq('room_id', room.id)
-                    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-                    .eq('status', 'CONFIRMED')
-                    .lt('completed_at', twoDaysAgo);
-
-                if (twoDaysCount >= 1 && yesterdayCount === 0 && todayCount === 0) {
-                    const { data: profile } = await supabase.from('profiles').select('streak_days').eq('id', userId).single();
-                    const lostStreak = profile?.streak_days || 0;
-                    if (lostStreak > 0) {
-                        await supabase.from('profiles').update({ streak_days: 0 }).eq('id', userId);
-                        await createNotification(userId, 'STREAK_LOST',
-                            '💔 Streak Lost',
-                            `Your ${lostStreak}-day dare streak has ended. Start a new one today!`,
-                            { room_id: room.id, lost_streak: lostStreak }
-                        );
-                    }
-                }
-            }
+          if (streakDays % 7 === 0) {
+            await createNotification(userId, 'DAILY_STREAK_MILESTONE', null, null, {
+              room_id: room.id,
+              streak_days: streakDays,
+            });
+          }
         }
-    } catch (err) {
-        console.error('[Scheduler] checkStreaks error:', err.message);
+
+        if (yesterdayCount >= 1 && todayCount === 0) {
+          await createNotification(userId, 'STREAK_AT_RISK', null, null, { room_id: room.id });
+
+          // Also evaluate Tier-1 COUNTDOWN_STREAK against local day end
+          const tz = profile?.preferences?.timezone || rules.default_timezone || 'Asia/Kolkata';
+          const { hour, minute, dateStr } = getLocalTimeParts(tz, now);
+          const elapsedDayMs = (hour * 60 + minute) * MINUTE;
+          const dayStartMs = now.getTime() - elapsedDayMs;
+          const dayEndMs = dayStartMs + DAY;
+
+          await evaluateCountdown({
+            userId,
+            type: 'COUNTDOWN_STREAK',
+            entityId: `${userId}:${dateStr}`,
+            startTimeMs: dayStartMs,
+            endTimeMs: dayEndMs,
+            steps: rules.countdown_t1_steps || [50, 80, 95],
+            minSpacingMs: (rules.countdown_min_spacing_minutes || 30) * MINUTE,
+            extraData: { room_id: room.id, date: dateStr },
+          });
+        }
+
+        const { count: twoDaysCount } = await supabase
+          .from('room_card_sends')
+          .select('*', { count: 'exact', head: true })
+          .eq('room_id', room.id)
+          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
+          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .lt('confirmed_at', twoDaysAgo);
+
+        if (twoDaysCount >= 1 && yesterdayCount === 0 && todayCount === 0) {
+          const lostStreak = profile?.streak_days || 0;
+          if (lostStreak > 0) {
+            await supabase.from('profiles').update({ streak_days: 0 }).eq('id', userId);
+            await createNotification(userId, 'STREAK_LOST', null, null, {
+              room_id: room.id,
+              lost_streak: lostStreak,
+            });
+          }
+        }
+      }
     }
+  } catch (err) {
+    console.error('[Scheduler] checkStreaks error:', err.message);
+  }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 7. WEEKLY_RECAP — every Sunday
-// ─────────────────────────────────────────────────────────────────────────────
 const sendWeeklyRecap = async () => {
-    try {
-        const dayOfWeek = new Date().getDay(); // 0 = Sunday
-        if (dayOfWeek !== 0) return;
+  try {
+    if (new Date().getDay() !== 0) return;
+    const weekAgo = new Date(Date.now() - 7 * DAY).toISOString();
 
-        const weekAgo = new Date(Date.now() - 7 * DAY).toISOString();
+    const { data: activeRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id')
+      .eq('status', 'ACTIVE');
 
-        const { data: activeRooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id')
-            .eq('status', 'ACTIVE');
+    for (const room of (activeRooms || [])) {
+      const userIds = [room.host_id, room.partner_id].filter(Boolean);
+      const { count: weeklyCompleted } = await supabase
+        .from('room_card_sends')
+        .select('*', { count: 'exact', head: true })
+        .eq('room_id', room.id)
+        .in('status', ['COMPLETED', 'CONFIRMED'])
+        .gte('confirmed_at', weekAgo);
 
-        for (const room of (activeRooms || [])) {
-            const userIds = [room.host_id, room.partner_id].filter(Boolean);
-
-            const { count: weeklyCompleted } = await supabase
-                .from('room_card_sends')
-                .select('*', { count: 'exact', head: true })
-                .eq('room_id', room.id)
-                .eq('status', 'CONFIRMED')
-                .gte('completed_at', weekAgo);
-
-            for (const userId of userIds) {
-                await createNotification(userId, 'WEEKLY_RECAP',
-                    '📊 Your Weekly Recap',
-                    `This week you and your partner completed ${weeklyCompleted || 0} dares together. Keep it going!`,
-                    { room_id: room.id, weekly_completed: weeklyCompleted || 0 }
-                );
-            }
-        }
-    } catch (err) {
-        console.error('[Scheduler] sendWeeklyRecap error:', err.message);
+      for (const userId of userIds) {
+        await createNotification(userId, 'WEEKLY_RECAP', null, null, {
+          room_id: room.id,
+          weekly_completed: weeklyCompleted || 0,
+        });
+      }
     }
+  } catch (err) {
+    console.error('[Scheduler] sendWeeklyRecap error:', err.message);
+  }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 8. RELATIONSHIP_MILESTONE — every 30 days of active room
-// ─────────────────────────────────────────────────────────────────────────────
 const checkRelationshipMilestones = async () => {
-    try {
-        const { data: activeRooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id, created_at, milestone_notified_days')
-            .eq('status', 'ACTIVE');
+  try {
+    const { data: activeRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id, created_at, expiry_type, milestone_notified_days')
+      .eq('status', 'ACTIVE');
 
-        for (const room of (activeRooms || [])) {
-            if (!room.partner_id) continue;
-            const daysActive = Math.floor((Date.now() - new Date(room.created_at)) / DAY);
-            const milestones = [30, 60, 90, 180, 365];
+    for (const room of (activeRooms || [])) {
+      if (!room.partner_id) continue;
+      const daysActive = Math.floor((Date.now() - new Date(room.created_at)) / DAY);
+      const milestones = [30, 60, 90, 180, 365];
 
-            for (const milestone of milestones) {
-                if (daysActive >= milestone && !(room.milestone_notified_days || []).includes(milestone)) {
-                    const notifyIds = [room.host_id, room.partner_id];
-                    for (const userId of notifyIds) {
-                        await createNotification(userId, 'RELATIONSHIP_MILESTONE',
-                            `🎉 ${milestone}-Day Milestone!`,
-                            `You and your partner have been playing for ${milestone} days! Congratulations!`,
-                            { room_id: room.id, milestone_days: milestone }
-                        );
-                    }
-                    const updatedDays = [...(room.milestone_notified_days || []), milestone];
-                    await supabase.from('rooms').update({ milestone_notified_days: updatedDays }).eq('id', room.id);
-                }
+      for (const milestone of milestones) {
+        if (daysActive >= milestone && !(room.milestone_notified_days || []).includes(milestone)) {
+          const notifyIds = [room.host_id, room.partner_id];
+          for (const userId of notifyIds) {
+            if (milestone === 30 && room.expiry_type === '30_DAYS') {
+              await createNotification(userId, 'MONTHLY_JOURNEY', null, null, {
+                room_id: room.id,
+                milestone_days: 30,
+              });
+            } else {
+              await createNotification(userId, 'RELATIONSHIP_MILESTONE', null, null, {
+                room_id: room.id,
+                milestone_days: milestone,
+              });
             }
+          }
+          const updatedDays = [...(room.milestone_notified_days || []), milestone];
+          await supabase.from('rooms').update({ milestone_notified_days: updatedDays }).eq('id', room.id);
         }
-    } catch (err) {
-        console.error('[Scheduler] checkRelationshipMilestones error:', err.message);
+      }
     }
+  } catch (err) {
+    console.error('[Scheduler] checkRelationshipMilestones error:', err.message);
+  }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 9. COMPLETION_RATE_MILESTONE & LEVEL_UP
-// ─────────────────────────────────────────────────────────────────────────────
 const checkCompletionMilestones = async () => {
-    try {
-        const { data: activeRooms } = await supabase
-            .from('rooms')
-            .select('id, host_id, partner_id')
-            .eq('status', 'ACTIVE');
+  try {
+    const { data: activeRooms } = await supabase
+      .from('rooms')
+      .select('id, host_id, partner_id')
+      .eq('status', 'ACTIVE');
 
-        for (const room of (activeRooms || [])) {
-            const userIds = [room.host_id, room.partner_id].filter(Boolean);
+    for (const room of (activeRooms || [])) {
+      const userIds = [room.host_id, room.partner_id].filter(Boolean);
 
-            for (const userId of userIds) {
-                const { count: total } = await supabase
-                    .from('room_card_sends')
-                    .select('*', { count: 'exact', head: true })
-                    .eq('room_id', room.id)
-                    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
+      for (const userId of userIds) {
+        const partnerId = userId === room.host_id ? room.partner_id : room.host_id;
 
-                const { count: completed } = await supabase
-                    .from('room_card_sends')
-                    .select('*', { count: 'exact', head: true })
-                    .eq('room_id', room.id)
-                    .eq('status', 'CONFIRMED')
-                    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
+        const { count: total } = await supabase
+          .from('room_card_sends')
+          .select('*', { count: 'exact', head: true })
+          .eq('room_id', room.id)
+          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
 
-                if (!total || total === 0) continue;
-                const rate = Math.floor((completed / total) * 100);
+        const { count: completed } = await supabase
+          .from('room_card_sends')
+          .select('*', { count: 'exact', head: true })
+          .eq('room_id', room.id)
+          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
 
-                const { data: profile } = await supabase
-                    .from('profiles')
-                    .select('completion_milestone_notified, level')
-                    .eq('id', userId)
-                    .single();
+        if (!total || total === 0) continue;
+        const rate = Math.floor((completed / total) * 100);
 
-                // Completion rate milestones: 25%, 50%, 75%, 100%
-                const rMilestones = [25, 50, 75, 100];
-                for (const m of rMilestones) {
-                    if (rate >= m && !(profile?.completion_milestone_notified || []).includes(m)) {
-                        await createNotification(userId, 'COMPLETION_RATE_MILESTONE',
-                            `⭐ ${m}% Completion Rate!`,
-                            `You've completed ${m}% of all dares in your room. Outstanding!`,
-                            { room_id: room.id, rate: m }
-                        );
-                        const updated = [...(profile?.completion_milestone_notified || []), m];
-                        await supabase.from('profiles').update({ completion_milestone_notified: updated }).eq('id', userId);
-                    }
-                }
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('completion_milestone_notified, level')
+          .eq('id', userId)
+          .single();
 
-                // Level up: every 10 completed dares
-                const currentLevel = profile?.level || 1;
-                const newLevel = Math.floor(completed / 10) + 1;
-                if (newLevel > currentLevel) {
-                    await supabase.from('profiles').update({ level: newLevel }).eq('id', userId);
-                    await createNotification(userId, 'LEVEL_UP',
-                        `🚀 Level Up! You're now Level ${newLevel}`,
-                        `You've completed ${completed} dares! Keep going to unlock more rewards.`,
-                        { room_id: room.id, level: newLevel }
-                    );
-                }
+        const rMilestones = [25, 50, 75, 100];
+        for (const m of rMilestones) {
+          if (rate >= m && !(profile?.completion_milestone_notified || []).includes(m)) {
+            await createNotification(userId, 'COMPLETION_RATE_MILESTONE', null, null, {
+              room_id: room.id,
+              rate: m,
+            });
+            if (partnerId) {
+              await createNotification(partnerId, 'PARTNER_HIT_MILESTONE', null, null, {
+                room_id: room.id,
+                rate: m,
+              });
             }
+            const updated = [...(profile?.completion_milestone_notified || []), m];
+            await supabase.from('profiles').update({ completion_milestone_notified: updated }).eq('id', userId);
+          }
         }
-    } catch (err) {
-        console.error('[Scheduler] checkCompletionMilestones error:', err.message);
+
+        // Elite couple tier check (>= 90% completion with >= 20 completed dares)
+        if (completed >= 20 && rate >= 90) {
+          const { count: alreadyTier } = await supabase
+            .from('notifications')
+            .select('*', { count: 'exact', head: true })
+            .eq('user_id', userId)
+            .eq('type', 'TOP_COUPLES_TIER')
+            .contains('data', { room_id: room.id });
+
+          if (!alreadyTier) {
+            await createNotification(userId, 'TOP_COUPLES_TIER', null, null, { room_id: room.id });
+          }
+        }
+
+        // Level up: every 10 completed dares
+        const currentLevel = profile?.level || 1;
+        const newLevel = Math.floor(completed / 10) + 1;
+        if (newLevel > currentLevel) {
+          await supabase.from('profiles').update({ level: newLevel }).eq('id', userId);
+          await createNotification(userId, 'LEVEL_UP', null, null, {
+            room_id: room.id,
+            level: newLevel,
+          });
+        }
+      }
     }
+  } catch (err) {
+    console.error('[Scheduler] checkCompletionMilestones error:', err.message);
+  }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Start all scheduled jobs
-// ─────────────────────────────────────────────────────────────────────────────
 const startScheduledJobs = () => {
-    console.log('[Scheduler] Starting notification scheduler jobs...');
+  if (schedulerStarted) return;
+  schedulerStarted = true;
+  console.log('[Scheduler] Starting v3.0 notification & daily engagement scheduler...');
 
-    // Every 1 hour: card reminders, deadline warnings, expired dares, room expiry, inactivity
-    setInterval(checkCardReminders, HOUR);
-    setInterval(checkRoomExpiry, HOUR);
-    setInterval(checkPartnerInactivity, HOUR);
+  // 1-minute tick: quiet-hour flush + Daily Love Fact (12:30 PM) + Evening Nudge (9:00 PM)
+  setInterval(runDailyEngagementTick, MINUTE);
 
-    // Every 6 hours: streaks, completion milestones, level up
-    setInterval(checkStreaks, 6 * HOUR);
-    setInterval(checkCompletionMilestones, 6 * HOUR);
+  // 5-minute tick: Countdown clocks (T1/T2/T3) + Card reminders + Expiry checks
+  setInterval(checkCountdownsAndExpiry, 5 * MINUTE);
 
-    // Every 24 hours: weekly recap (internally checks if Sunday), relationship milestones
-    setInterval(sendWeeklyRecap, DAY);
-    setInterval(checkRelationshipMilestones, DAY);
+  // 1-hour tick: Inactivity escalation (Day 1/3/7) + Partner quiet
+  setInterval(checkInactivityNudges, HOUR);
 
-    // Run immediately on start
-    checkCardReminders();
-    checkRoomExpiry();
-    checkStreaks();
-    checkCompletionMilestones();
-    checkRelationshipMilestones();
+  // 6-hour tick: Streaks, Completion milestones, Level up
+  setInterval(checkStreaks, 6 * HOUR);
+  setInterval(checkCompletionMilestones, 6 * HOUR);
 
-    console.log('[Scheduler] All notification jobs started.');
+  // 24-hour tick: Weekly recap & Relationship milestones
+  setInterval(sendWeeklyRecap, DAY);
+  setInterval(checkRelationshipMilestones, DAY);
+
+  // Initial warmup sweep
+  runDailyEngagementTick();
+  checkCountdownsAndExpiry();
+  checkStreaks();
+  checkCompletionMilestones();
+  checkRelationshipMilestones();
+
+  console.log('[Scheduler] All v3.0 notification jobs started.');
 };
 
-module.exports = { startScheduledJobs };
+module.exports = {
+  startScheduledJobs,
+  runDailyEngagementTick,
+  checkCountdownsAndExpiry,
+  checkInactivityNudges,
+  checkStreaks,
+  checkCompletionMilestones,
+  checkRelationshipMilestones,
+  sendWeeklyRecap,
+  evaluateCountdown,
+};

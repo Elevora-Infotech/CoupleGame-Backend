@@ -26,4 +26,9 @@ router.get('/notifications/scheduled',       ctrl.getScheduled);
 router.post('/notifications/schedule',       ctrl.schedule);
 router.delete('/notifications/scheduled/:id', ctrl.cancelScheduled);
 
+// Engine Rules & Timelines (Admin synced with Spec v3.0)
+router.get('/notifications/rules',        ctrl.getRules);
+router.put('/notifications/rules',        ctrl.updateRules);
+router.post('/notifications/rules/reset', ctrl.resetRules);
+
 module.exports = router;

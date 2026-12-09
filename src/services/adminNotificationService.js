@@ -17,18 +17,38 @@
 
 const { supabase } = require('../db/supabase');
 const { createNotification } = require('./notificationService');
+const { NOTIFICATION_CATALOG, DEFAULT_NOTIFICATION_RULES } = require('../constants/notificationCatalog');
+const {
+  getNotificationRules,
+  updateNotificationRules,
+  syncCatalogTemplatesToDb,
+  invalidateTemplatesCache,
+} = require('./notificationRulesService');
 
 // ─────────────────────────────────────────────────────────────
-// A. Get Notification Templates (all 10 types + their config)
+// A. Get Notification Templates (all v3.0 types + metadata + DB toggles)
 // ─────────────────────────────────────────────────────────────
 const getNotificationTemplates = async () => {
+  await syncCatalogTemplatesToDb();
   const { data, error } = await supabase
     .from('notification_templates')
     .select('*')
     .order('type');
 
   if (error) throw error;
-  return data;
+  return (data || []).map((row) => {
+    const def = NOTIFICATION_CATALOG[row.type] || {};
+    return {
+      ...row,
+      category: def.category || 'System / Legacy',
+      tier: def.tier || 'solo',
+      notif_class: def.class || 'active_play',
+      route: def.route || 'Main',
+      phrases: def.phrases || [],
+      templatesByPct: def.templatesByPct || null,
+      is_retired: row.type === 'CARD_DEADLINE_WARN' || row.type === 'ROOM_EXPIRING_SOON',
+    };
+  });
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -51,6 +71,7 @@ const updateTemplate = async (id, { title, body }) => {
     .single();
 
   if (error || !data) { const e = new Error('Template not found.'); e.status = 404; throw e; }
+  invalidateTemplatesCache();
   return data;
 };
 
@@ -66,57 +87,121 @@ const toggleTemplate = async (id, is_enabled) => {
     .single();
 
   if (error || !data) { const e = new Error('Template not found.'); e.status = 404; throw e; }
+  invalidateTemplatesCache();
   return data;
 };
 
 // ─────────────────────────────────────────────────────────────
-// D. Send a Manual Notification
-// target: 'all' | specific userId
+// D. Send a Manual Notification (System Overall Alert OR Custom Broadcast/Single)
+// Guarantee delivery to app + phone (bypasses quiet hours, caps & user mute pref)
 // ─────────────────────────────────────────────────────────────
-const sendManualNotification = async (adminId, { title, body, target_user_id, data = {} }) => {
+const sendManualNotification = async (adminId, {
+  title,
+  body,
+  target_user_id,
+  mode = 'custom', // 'custom' | 'system_overall' | 'bundle_ending_soon'
+  route = 'Popup',
+  data = {},
+}) => {
   if (!title?.trim() || !body?.trim()) {
     const e = new Error('title and body are required.'); e.status = 400; throw e;
   }
 
-  // If target_user_id is provided, send to that one user
-  if (target_user_id) {
-    await createNotification(target_user_id, 'ADMIN_BROADCAST', title.trim(), body.trim(), data);
+  const isSingle = mode !== 'system_overall' && Boolean(target_user_id && target_user_id.trim());
+  const eventType = mode === 'bundle_ending_soon'
+    ? 'BUNDLE_ENDING_SOON'
+    : (isSingle ? 'MANUAL_SINGLE' : 'MANUAL_BROADCAST');
 
-    // Log the manual send
+  const payloadData = {
+    ...data,
+    mode,
+    is_system_alert: mode === 'system_overall',
+    route: route || (mode === 'bundle_ending_soon' ? 'Store' : 'Popup'),
+  };
+  const forceOptions = {
+    force: true,
+    exactBody: true,
+    immediate: true,
+    awaitPush: true,
+    bypassUserPref: true,
+    skipQuietHours: true,
+    skipDedup: true,
+  };
+
+  if (isSingle) {
+    const res = await createNotification(target_user_id.trim(), eventType, title.trim(), body.trim(), payloadData, forceOptions);
+    const diag = res?.pushDiagnostics || {};
     await supabase.from('admin_notification_logs').insert([{
-      admin_id: adminId, type: 'MANUAL_SINGLE', title, body,
-      target_user_id, sent_count: 1,
+      admin_id: adminId,
+      type: 'MANUAL_SINGLE',
+      title: title.trim(),
+      body: body.trim(),
+      target_user_id: target_user_id.trim(),
+      sent_count: 1,
     }]);
 
-    return { sent_count: 1, target: 'single_user' };
+    return {
+      sent_count: 1,
+      push_delivered: diag.delivered ? 1 : 0,
+      fcm_delivered: diag.fcm?.ok ? 1 : 0,
+      expo_delivered: diag.expo?.ok ? 1 : 0,
+      no_token_count: (!diag.has_fcm_token && !diag.has_expo_token) ? 1 : 0,
+      target: 'single_user',
+      mode,
+    };
   }
 
-  // Otherwise, broadcast to ALL active users (chunked to avoid timeout)
   const { data: users, error: usersErr } = await supabase
     .from('users')
     .select('id');
 
   if (usersErr) throw usersErr;
-  if (!users?.length) return { sent_count: 0, target: 'all' };
-
-  // Send in batches of 50
-  let sentCount = 0;
-  const batchSize = 50;
-  for (let i = 0; i < users.length; i += batchSize) {
-    const batch = users.slice(i, i + batchSize);
-    await Promise.allSettled(
-      batch.map(u => createNotification(u.id, 'ADMIN_BROADCAST', title.trim(), body.trim(), data))
-    );
-    sentCount += batch.length;
+  if (!users?.length) {
+    return { sent_count: 0, push_delivered: 0, fcm_delivered: 0, expo_delivered: 0, no_token_count: 0, target: 'all', mode };
   }
 
-  // Log the broadcast
+  let sentCount = 0;
+  let pushDelivered = 0;
+  let fcmDelivered = 0;
+  let expoDelivered = 0;
+  let noTokenCount = 0;
+
+  const batchSize = 30;
+  for (let i = 0; i < users.length; i += batchSize) {
+    const batch = users.slice(i, i + batchSize);
+    const results = await Promise.allSettled(
+      batch.map(u => createNotification(u.id, eventType, title.trim(), body.trim(), payloadData, forceOptions))
+    );
+    results.forEach((r) => {
+      if (r.status === 'fulfilled' && r.value) {
+        sentCount += 1;
+        const diag = r.value.pushDiagnostics || {};
+        if (diag.delivered) pushDelivered += 1;
+        if (diag.fcm?.ok) fcmDelivered += 1;
+        if (diag.expo?.ok) expoDelivered += 1;
+        if (!diag.has_fcm_token && !diag.has_expo_token) noTokenCount += 1;
+      }
+    });
+  }
+
   await supabase.from('admin_notification_logs').insert([{
-    admin_id: adminId, type: 'MANUAL_BROADCAST', title, body,
-    target_user_id: null, sent_count: sentCount,
+    admin_id: adminId,
+    type: mode === 'system_overall' ? 'SYSTEM_OVERALL' : 'MANUAL_BROADCAST',
+    title: title.trim(),
+    body: body.trim(),
+    target_user_id: null,
+    sent_count: sentCount,
   }]);
 
-  return { sent_count: sentCount, target: 'all' };
+  return {
+    sent_count: sentCount,
+    push_delivered: pushDelivered,
+    fcm_delivered: fcmDelivered,
+    expo_delivered: expoDelivered,
+    no_token_count: noTokenCount,
+    target: 'all',
+    mode,
+  };
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -256,7 +341,7 @@ const runScheduledNotifications = async () => {
       let sentCount = 0;
 
       if (sched.target_type === 'single' && sched.target_user_id) {
-        await createNotification(sched.target_user_id, 'ADMIN_BROADCAST', sched.title, sched.body, sched.data || {});
+        await createNotification(sched.target_user_id, 'MANUAL_SINGLE', sched.title, sched.body, sched.data || {}, { force: true, exactBody: true });
         sentCount = 1;
       } else {
         // Broadcast to all
@@ -266,7 +351,7 @@ const runScheduledNotifications = async () => {
           for (let i = 0; i < users.length; i += batchSize) {
             const batch = users.slice(i, i + batchSize);
             await Promise.allSettled(
-              batch.map(u => createNotification(u.id, 'ADMIN_BROADCAST', sched.title, sched.body, sched.data || {}))
+              batch.map(u => createNotification(u.id, 'MANUAL_BROADCAST', sched.title, sched.body, sched.data || {}, { force: true, exactBody: true }))
             );
             sentCount += batch.length;
           }
@@ -366,6 +451,12 @@ const triggerAnniversaryNotifications = async (adminId) => {
   return { sent_count: sentCount };
 };
 
+const getRules = async () => getNotificationRules(true);
+
+const updateRules = async (updates) => updateNotificationRules(updates);
+
+const resetRules = async () => updateNotificationRules(DEFAULT_NOTIFICATION_RULES);
+
 module.exports = {
   getNotificationTemplates,
   updateTemplate,
@@ -378,4 +469,7 @@ module.exports = {
   getAdminNotificationLogs,
   runScheduledNotifications,
   triggerAnniversaryNotifications,
+  getRules,
+  updateRules,
+  resetRules,
 };

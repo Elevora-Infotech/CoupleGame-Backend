@@ -138,6 +138,7 @@ const createRoom = async (hostId, expiryType = '7_DAYS') => {
                 .maybeSingle();
 
             if (prof && prof.preferences) {
+                const hadPrevious30DayRoom = Boolean(prof.preferences.last_30_day_room_id);
                 const updated = {
                     ...prof.preferences,
                     is_vip: false,
@@ -149,6 +150,13 @@ const createRoom = async (hostId, expiryType = '7_DAYS') => {
                     .from('profiles')
                     .update({ preferences: updated })
                     .eq('id', hostId);
+
+                if (hadPrevious30DayRoom) {
+                    createNotification(hostId, 'ROOM_RENEWED', null, null, {
+                        room_id: data.id,
+                        code: data.code,
+                    }).catch(() => {});
+                }
             }
         } catch (consumeErr) {
             console.warn('[RoomService] Could not consume VIP pass:', consumeErr.message);

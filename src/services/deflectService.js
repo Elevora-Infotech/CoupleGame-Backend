@@ -36,7 +36,7 @@ const ALLOWS_IN_PROGRESS = ['CANCEL_IN_PROGRESS'];
 // Grant Deflect Cards to a User for a Room
 // 30_DAYS gets 5 cards, 7_DAYS gets 1 card
 // ─────────────────────────────────────────────────────────────
-const grantDeflectCards = async (userId, roomId, count = 5) => {
+const grantDeflectCards = async (userId, roomId, count = 5, options = {}) => {
   const { data: allDeflectCards, error: fetchErr } = await supabase
     .from('cards')
     .select('id')
@@ -63,6 +63,11 @@ const grantDeflectCards = async (userId, roomId, count = 5) => {
   const { error: insertErr } = await supabase.from('user_card_deck').insert(deckRows);
   if (insertErr) {
     console.error('[DeflectService] Failed to grant deflect cards:', insertErr.message);
+  } else if (options?.notify) {
+    await createNotification(userId, 'DEFLECT_CARD_EARNED', null, null, {
+      room_id: roomId,
+      count: selected.length,
+    });
   }
 };
 
@@ -173,10 +178,21 @@ const useDeflectCard = async (userId, sendId, deflectDeckCardId) => {
   await createNotification(
     send.sender_id,
     'CARD_DEFLECTED',
-    '🛡️ Deflect Card Used!',
-    `Your partner played "${deflectCardName}": ${result.message}`,
-    { send_id: sendId, room_id: send.room_id }
+    null,
+    null,
+    { send_id: sendId, room_id: send.room_id, deflect_card_name: deflectCardName }
   );
+
+  // Check remaining deflect cards -> fire DEFLECT_LOW_WARNING if down to 1
+  Promise.resolve().then(async () => {
+    const remaining = await getDeflectCards(userId, send.room_id);
+    if (remaining.length === 1) {
+      await createNotification(userId, 'DEFLECT_LOW_WARNING', null, null, {
+        room_id: send.room_id,
+        remaining_deflects: 1,
+      });
+    }
+  }).catch(() => {});
 
   // ── STEP 6: Return structured result ─────────────────────────
   return {

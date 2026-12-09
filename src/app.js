@@ -91,25 +91,15 @@ app.use('/api/v1/admin/settings',     adminSettingsRoutes);
 app.use('/api/v1/admin/coupons',      adminCouponRoutes);
 
 // ── Scheduled Notification Runner (every 60 seconds) ──────────────
-const { runScheduledNotifications, triggerAnniversaryNotifications } = require('./services/adminNotificationService');
+// Note: Anniversary cron removed per Spec v3.0 Decision Log (Occasions category dropped)
+const { runScheduledNotifications } = require('./services/adminNotificationService');
 const { startScheduledJobs } = require('./services/gameSchedulerService');
 startScheduledJobs();
-let lastAnnivRun = null;
 
 setInterval(() => {
   runScheduledNotifications().catch(err =>
     console.error('[Scheduler] runScheduledNotifications error:', err.message)
   );
-
-  // Auto trigger anniversaries at 10:00 AM server time every day
-  const now = new Date();
-  const dateStr = now.toDateString();
-  if (now.getHours() === 10 && lastAnnivRun !== dateStr) {
-    lastAnnivRun = dateStr;
-    triggerAnniversaryNotifications(null).catch(err =>
-      console.error('[Scheduler] triggerAnniversaryNotifications error:', err.message)
-    );
-  }
 }, 60 * 1000); // every 60 seconds
 
 // Global Error Handler

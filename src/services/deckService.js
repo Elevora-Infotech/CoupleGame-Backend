@@ -385,15 +385,29 @@ const sendCard = async (senderId, deckCardId, roomId, receiverId, message) => {
 
   const sendRecord = sendRes.data;
 
-  // ── Notify receiver in background (non-blocking) ─────────────────
+  // ── Notify receiver + check FIRST_CARD_OF_DAY (non-blocking) ────
   const cardName = sendRecord.cards?.name || 'a card';
   createNotification(
     resolvedReceiverId,
     'CARD_RECEIVED',
-    '💫 You received a card!',
-    `Your partner sent you "${cardName}". Tap to view and respond.`,
+    null,
+    null,
     { send_id: sendRecord.id, card_id: sendRecord.cards?.id, room_id: roomId }
   ).catch(() => {});
+
+  // Check if this is sender's first card sent today (Spec v3.0 FIRST_CARD_OF_DAY)
+  Promise.resolve().then(async () => {
+    const todayUtc = new Date();
+    todayUtc.setUTCHours(0, 0, 0, 0);
+    const { count: todaySentCount } = await supabase
+      .from('room_card_sends')
+      .select('id', { count: 'exact', head: true })
+      .eq('sender_id', senderId)
+      .gte('sent_at', todayUtc.toISOString());
+    if (todaySentCount === 1) {
+      await createNotification(senderId, 'FIRST_CARD_OF_DAY', null, null, { room_id: roomId });
+    }
+  }).catch(() => {});
 
   const t5 = performance.now();
   console.log(`[PERF] sendCard total time: ${(t5 - t0).toFixed(2)} ms`);
@@ -523,14 +537,31 @@ const markCardComplete = async (receiverId, sendId) => {
 
   if (error || !data) throwError('Card not found or not in progress.', 404);
 
-  // ── Notify sender: receiver marked card as complete, awaiting confirmation ──
+  // ── Notify sender: receiver marked card as complete ──
   await createNotification(
     data.sender_id,
     'CARD_COMPLETED',
-    '🎉 Card Completed!',
-    'Your partner completed the card challenge! Tap to confirm.',
+    null,
+    null,
     { send_id: data.id, room_id: data.room_id }
   );
+
+  // Check COMEBACK_AFTER_PENALTY (receiver completed a dare after a recent penalty)
+  Promise.resolve().then(async () => {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const { count: recentPenCount } = await supabase
+      .from('penalty_log')
+      .select('id', { count: 'exact', head: true })
+      .eq('room_id', data.room_id)
+      .eq('penalized_user', receiverId)
+      .gte('created_at', sevenDaysAgo);
+    if ((recentPenCount || 0) > 0) {
+      await createNotification(receiverId, 'COMEBACK_AFTER_PENALTY', null, null, {
+        send_id: data.id,
+        room_id: data.room_id,
+      });
+    }
+  }).catch(() => {});
 
   return data;
 };
@@ -611,8 +642,16 @@ const sendReminder = async (receiverId, sendId) => {
 
 // ─────────────────────────────────────────────────────────────
 // CARD GAME ENGINE — Mark as Seen (Receiver opens card)
+// Fires CARD_OPENED_BY_PARTNER on first open
 // ─────────────────────────────────────────────────────────────
 const markCardSeen = async (receiverId, sendId) => {
+  const { data: before } = await supabase
+    .from('room_card_sends')
+    .select('id, is_seen, sender_id, room_id')
+    .eq('id', sendId)
+    .eq('receiver_id', receiverId)
+    .maybeSingle();
+
   const { data, error } = await supabase
     .from('room_card_sends')
     .update({ is_seen: true, seen_at: new Date().toISOString() })
@@ -622,45 +661,27 @@ const markCardSeen = async (receiverId, sendId) => {
     .single();
 
   if (error || !data) throwError('Send record not found or not yours.', 404);
+
+  if (before && !before.is_seen && before.sender_id) {
+    createNotification(
+      before.sender_id,
+      'CARD_OPENED_BY_PARTNER',
+      null,
+      null,
+      { send_id: sendId, room_id: before.room_id }
+    ).catch(() => {});
+  }
+
   return data;
 };
 
 // ─────────────────────────────────────────────────────────────
 // CARD GAME ENGINE — Get Card Send History for a Room
+// (CARD_DEADLINE_WARN retired in Spec v3.0 — superseded by COUNTDOWN_ACCEPT/COMPLETE)
 // ─────────────────────────────────────────────────────────────
 const getCardSendHistory = async (userId, roomId) => {
   await resolveOverdueStatuses(userId, roomId); // lazily update before returning
   await resolvePendingPenalties(userId, roomId);
-
-  // ── CARD_DEADLINE_WARN: warn receiver if card expires within 4h ──
-  const fourHoursFromNow = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
-  const { data: nearDeadline } = await supabase
-    .from('room_card_sends')
-    .select('id, room_id, sender_id, respond_deadline, cards(name)')
-    .eq('receiver_id', userId)
-    .eq('room_id', roomId)
-    .eq('status', 'SENT')
-    .eq('deadline_warned', false)   // only warn once
-    .lte('respond_deadline', fourHoursFromNow)
-    .gt('respond_deadline', new Date().toISOString()); // not yet expired
-
-  if (nearDeadline?.length) {
-    await Promise.allSettled(nearDeadline.map(async (send) => {
-      const cardName = send.cards?.name || 'a card';
-      const deadline = new Date(send.respond_deadline).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-      await createNotification(
-        userId,
-        'CARD_DEADLINE_WARN',
-        '⏰ Card Expiring Soon!',
-        `"${cardName}" must be accepted or responded to by ${deadline} or you may receive a penalty.`,
-        { send_id: send.id, room_id: send.room_id }
-      );
-      // Mark warned so we don't spam
-      await supabase.from('room_card_sends')
-        .update({ deadline_warned: true })
-        .eq('id', send.id);
-    }));
-  }
 
   const { data, error } = await supabase
     .from('room_card_sends')

@@ -46,11 +46,11 @@ const deleteNotification = async (req, res, next) => {
 // POST /api/v1/notifications/register-push-token
 const registerPushToken = async (req, res, next) => {
   try {
-    const { pushToken, fcmToken, platform } = req.body || {};
-    if (!pushToken && !fcmToken) {
-      return res.status(400).json({ status: 'error', message: 'pushToken or fcmToken is required' });
+    const { pushToken, fcmToken, platform, timezone } = req.body || {};
+    if (!pushToken && !fcmToken && !timezone) {
+      return res.status(400).json({ status: 'error', message: 'pushToken, fcmToken, or timezone is required' });
     }
-    await notifSvc.savePushToken(req.user.id, { pushToken, fcmToken, platform });
+    await notifSvc.savePushToken(req.user.id, { pushToken, fcmToken, platform, timezone });
     res.json({ status: 'success', message: 'Push token registered successfully.' });
   } catch (e) { next(e); }
 };

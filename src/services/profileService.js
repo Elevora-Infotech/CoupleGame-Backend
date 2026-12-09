@@ -117,6 +117,14 @@ const updateProfile = async (userId, updateData) => {
       .eq('id', userId);
   }
 
+  // Notify user (PROFILE_UPDATED) if editable profile fields changed
+  if (first_name || last_name || bio || avatar_url || date_of_birth) {
+    try {
+      const { createNotification } = require('./notificationService');
+      await createNotification(userId, 'PROFILE_UPDATED', null, null, { route: 'Profile' });
+    } catch {}
+  }
+
   // Notify partner if they are in an active room
   try {
     const { getActiveRoom } = require('./roomService');

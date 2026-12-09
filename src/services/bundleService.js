@@ -43,6 +43,34 @@ const createBundle = async (data) => {
     .single();
 
   if (error) throwError(error.message, 400);
+
+  // Spec v3.0: Notify users in active 30-day rooms when a new bundle lands
+  Promise.resolve().then(async () => {
+    if (bundle?.is_active !== false) {
+      const { createNotification } = require('./notificationService');
+      const { data: vipRooms } = await supabase
+        .from('rooms')
+        .select('host_id, partner_id')
+        .eq('status', 'ACTIVE')
+        .eq('expiry_type', '30_DAYS')
+        .limit(200);
+      const userIds = new Set();
+      (vipRooms || []).forEach((r) => {
+        if (r.host_id) userIds.add(r.host_id);
+        if (r.partner_id) userIds.add(r.partner_id);
+      });
+      await Promise.allSettled(
+        Array.from(userIds).map((uid) =>
+          createNotification(uid, 'NEW_BUNDLE_AVAILABLE', null, null, {
+            bundle_id: bundle.id,
+            bundle_name: bundle.name,
+            route: 'Store',
+          })
+        )
+      );
+    }
+  }).catch(() => {});
+
   return bundle;
 };
 

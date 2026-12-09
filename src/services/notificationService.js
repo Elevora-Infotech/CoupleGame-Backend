@@ -27,6 +27,16 @@ const path = require('path');
 const axios = require('axios');
 const { GoogleAuth } = require('google-auth-library');
 const { supabase } = require('../db/supabase');
+const {
+  NOTIFICATION_CATALOG,
+  NOTIFICATION_CLASSES,
+  NOTIFICATION_TIERS,
+  DEFAULT_NOTIFICATION_RULES,
+} = require('../constants/notificationCatalog');
+const {
+  getNotificationRules,
+  getTemplatesMap,
+} = require('./notificationRulesService');
 
 // ─────────────────────────────────────────────────────────────
 // HELPER: Load Firebase Service Account for Direct FCM HTTP v1
@@ -324,24 +334,87 @@ const deliverRemotePush = async (userId, title, body, data = {}) => {
 };
 
 // ─────────────────────────────────────────────────────────────
-// Core: Create & Push a Notification
-// Call this from any service to notify a user.
-//
-// @param {string} userId     - The recipient user's UUID
-// @param {string} type       - One of the NOTIFICATION TYPES above
-// @param {string} title      - Short title (shown in bell icon popup)
-// @param {string} body       - Longer description text
-// @param {object} data       - Extra context: { send_id, card_id, room_id, ... }
-// @param {object} options    - Optional flags: { awaitPush?: boolean }
+// v3.0 Engine Helpers: Timezone, Quiet Hours, Rotation, Caps, Bundling
 // ─────────────────────────────────────────────────────────────
 const recentNotifCache = new Map();
 const DEDUP_WINDOW_MS = 2000;
+const recentPhraseIndexCache = new Map(); // `${userId}:${type}` -> lastIndex
+const userBundleBuffers = new Map();      // userId -> { timer, events: [] }
+const lastUserNonCriticalSentAt = new Map(); // userId -> timestamp (ms)
+const quietQueuedUsers = new Set();       // fast check before scanning DB
 
-const createNotification = async (userId, type, title, body, data = {}, options = {}) => {
+const getLocalTimeParts = (timeZone = 'Asia/Kolkata', date = new Date()) => {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+    const hour = Number(parts.hour === '24' ? 0 : parts.hour);
+    const minute = Number(parts.minute);
+    return {
+      dateStr: `${parts.year}-${parts.month}-${parts.day}`,
+      hour: Number.isFinite(hour) ? hour : 12,
+      minute: Number.isFinite(minute) ? minute : 0,
+    };
+  } catch {
+    return getLocalTimeParts('Asia/Kolkata', date);
+  }
+};
+
+const isInQuietHours = (rules, timeZone, date = new Date()) => {
+  if (!rules?.quiet_hours_enabled) return false;
+  const start = Number(rules.quiet_hours_start_hour ?? 23);
+  const end = Number(rules.quiet_hours_end_hour ?? 8);
+  if (start === end) return false;
+  const { hour } = getLocalTimeParts(timeZone || rules.default_timezone, date);
+  return start > end ? (hour >= start || hour < end) : (hour >= start && hour < end);
+};
+
+const formatCountdownTimeLeft = (msRemaining) => {
+  const safeMs = Math.max(60 * 1000, Number(msRemaining) || 0);
+  const totalMinutes = Math.round(safeMs / 60000);
+  if (totalMinutes < 60) {
+    return `${Math.max(1, totalMinutes)}m`;
+  }
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMins = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+};
+
+const pickRotatingPhrase = (userId, type, phrases = [], fallback = '') => {
+  if (!Array.isArray(phrases) || phrases.length === 0) return { text: fallback, index: -1 };
+  if (phrases.length === 1) return { text: phrases[0], index: 0 };
+
+  const key = `${userId}:${type}`;
+  const lastIdx = recentPhraseIndexCache.has(key) ? recentPhraseIndexCache.get(key) : -1;
+  let nextIdx = Math.floor(Math.random() * phrases.length);
+  if (nextIdx === lastIdx) {
+    nextIdx = (lastIdx + 1 + Math.floor(Math.random() * (phrases.length - 1))) % phrases.length;
+  }
+  recentPhraseIndexCache.set(key, nextIdx);
+  if (recentPhraseIndexCache.size > 5000) {
+    const firstKey = recentPhraseIndexCache.keys().next().value;
+    if (firstKey) recentPhraseIndexCache.delete(firstKey);
+  }
+  return { text: phrases[nextIdx], index: nextIdx };
+};
+
+const deliverNotificationImmediate = async (userId, type, title, body, data = {}, options = {}) => {
   try {
     const dedupKey = `${userId}:${type}:${title}:${body}`;
     const lastSentAt = recentNotifCache.get(dedupKey);
-    if (lastSentAt && Date.now() - lastSentAt < DEDUP_WINDOW_MS) {
+    if (!options?.skipDedup && lastSentAt && Date.now() - lastSentAt < DEDUP_WINDOW_MS) {
       return null;
     }
     recentNotifCache.set(dedupKey, Date.now());
@@ -352,10 +425,18 @@ const createNotification = async (userId, type, title, body, data = {}, options 
       }
     }
 
+    const catalogDef = NOTIFICATION_CATALOG[type] || {};
+    const enrichedData = {
+      ...data,
+      route: data?.route || catalogDef.route || 'Main',
+      tier: catalogDef.tier || 'solo',
+      notif_class: catalogDef.class || 'active_play',
+    };
+
     // 1. Persist to database
     const { data: notif, error } = await supabase
       .from('notifications')
-      .insert([{ user_id: userId, type, title, body, data }])
+      .insert([{ user_id: userId, type, title, body, data: enrichedData }])
       .select('id, type, title, body, data, is_read, created_at')
       .single();
 
@@ -363,6 +444,8 @@ const createNotification = async (userId, type, title, body, data = {}, options 
       console.error('[NotificationService] DB insert error:', error.message);
       return null;
     }
+
+    lastUserNonCriticalSentAt.set(userId, Date.now());
 
     // 2. Push via Socket.io (real-time foreground)
     const io = getIoSafe();
@@ -379,7 +462,7 @@ const createNotification = async (userId, type, title, body, data = {}, options 
     }
 
     // 3. Send Remote Push Notification (Direct FCM v1 + Expo fallback)
-    const pushPayloadData = { ...data, type, notification_id: notif.id };
+    const pushPayloadData = { ...enrichedData, type, notification_id: notif.id };
     if (options?.awaitPush) {
       const pushDiagnostics = await deliverRemotePush(userId, title, body, pushPayloadData);
       return { ...notif, pushDiagnostics };
@@ -391,8 +474,276 @@ const createNotification = async (userId, type, title, body, data = {}, options 
 
     return notif;
   } catch (err) {
-    // Notifications should NEVER crash the calling service
     console.error('[NotificationService] Unexpected error:', err.message);
+    return null;
+  }
+};
+
+const flushUserBundle = async (userId) => {
+  const entry = userBundleBuffers.get(userId);
+  if (!entry) return null;
+  if (entry.timer) clearTimeout(entry.timer);
+  userBundleBuffers.delete(userId);
+
+  const events = entry.events || [];
+  if (events.length === 0) return null;
+
+  if (events.length === 1) {
+    const ev = events[0];
+    return deliverNotificationImmediate(userId, ev.type, ev.title, ev.body, ev.data, ev.options);
+  }
+
+  if (events.length === 2) {
+    const [e1, e2] = events;
+    const act1 = NOTIFICATION_CATALOG[e1.type]?.mergeAction || 'updated a card';
+    const act2 = NOTIFICATION_CATALOG[e2.type]?.mergeAction || 'made a move';
+    const mergedBody = act1 === act2
+      ? `Your partner made 2 moves (${act1}) 💕`
+      : `Your partner ${act1} and ${act2} 💕`;
+    return deliverNotificationImmediate(
+      userId,
+      e2.type,
+      '💕 Partner Activity',
+      mergedBody,
+      { ...(e2.data || {}), bundled_count: 2, bundled_types: [e1.type, e2.type] },
+      { skipDedup: true }
+    );
+  }
+
+  const latest = events[events.length - 1];
+  const mergedBody = `Your partner made ${events.length} moves on your cards — open to see 👀`;
+  return deliverNotificationImmediate(
+    userId,
+    latest.type,
+    `👀 ${events.length} New Updates`,
+    mergedBody,
+    {
+      ...(latest.data || {}),
+      bundled_count: events.length,
+      bundled_types: events.map((e) => e.type),
+    },
+    { skipDedup: true }
+  );
+};
+
+const queueForQuietHours = async (userId, type, title, body, data = {}) => {
+  try {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('preferences')
+      .eq('id', userId)
+      .maybeSingle();
+
+    let prefs = profile?.preferences || {};
+    if (typeof prefs === 'string') {
+      try { prefs = JSON.parse(prefs); } catch { prefs = {}; }
+    }
+
+    const queue = Array.isArray(prefs.notif_quiet_queue) ? prefs.notif_quiet_queue.slice(-19) : [];
+    queue.push({ type, title, body, data, queued_at: new Date().toISOString() });
+
+    await supabase
+      .from('profiles')
+      .update({ preferences: { ...prefs, notif_quiet_queue: queue } })
+      .eq('id', userId);
+
+    quietQueuedUsers.add(userId);
+    return { queued: true, reason: 'quiet_hours', count: queue.length };
+  } catch (err) {
+    console.warn('[NotificationService] queueForQuietHours error:', err.message);
+    return null;
+  }
+};
+
+const flushQuietHourQueues = async () => {
+  try {
+    const rules = await getNotificationRules();
+    const { data: profiles } = await supabase
+      .from('profiles')
+      .select('id, preferences')
+      .not('preferences->notif_quiet_queue', 'is', null);
+
+    if (!profiles?.length) return 0;
+
+    let flushedCount = 0;
+    for (const p of profiles) {
+      const prefs = typeof p.preferences === 'string'
+        ? (() => { try { return JSON.parse(p.preferences); } catch { return {}; } })()
+        : (p.preferences || {});
+
+      const queue = Array.isArray(prefs.notif_quiet_queue) ? prefs.notif_quiet_queue : [];
+      if (queue.length === 0) continue;
+
+      const tz = prefs.timezone || rules.default_timezone || 'Asia/Kolkata';
+      if (isInQuietHours(rules, tz)) continue;
+
+      // Clear queue first to avoid double-delivery on overlap
+      const updatedPrefs = { ...prefs };
+      delete updatedPrefs.notif_quiet_queue;
+      await supabase.from('profiles').update({ preferences: updatedPrefs }).eq('id', p.id);
+      quietQueuedUsers.delete(p.id);
+
+      for (const item of queue) {
+        await deliverNotificationImmediate(p.id, item.type, item.title, item.body, item.data || {}, { skipDedup: true });
+        flushedCount += 1;
+      }
+    }
+    return flushedCount;
+  } catch (err) {
+    console.warn('[NotificationService] flushQuietHourQueues error:', err.message);
+    return 0;
+  }
+};
+
+const createNotification = async (userId, type, title, body, data = {}, options = {}) => {
+  try {
+    if (!userId) return null;
+
+    const rules = await getNotificationRules();
+    const templatesMap = await getTemplatesMap();
+    const tpl = templatesMap.get(type);
+    const catalogDef = NOTIFICATION_CATALOG[type] || {};
+    const notifClass = options?.notifClass || catalogDef.class || NOTIFICATION_CLASSES.ACTIVE_PLAY;
+    const tier = options?.tier || catalogDef.tier || NOTIFICATION_TIERS.SOLO;
+    const isAdminOrForced = Boolean(
+      options?.force ||
+      options?.awaitPush ||
+      notifClass === NOTIFICATION_CLASSES.ADMIN ||
+      type === 'ADMIN_BROADCAST' ||
+      type === 'MANUAL_BROADCAST' ||
+      type === 'MANUAL_SINGLE' ||
+      type === 'TEST_NOTIFICATION'
+    );
+
+    // 1. Respect Admin Template Enable/Disable toggle (never blocks forced admin alerts)
+    if (!isAdminOrForced && tpl && tpl.is_enabled === false) {
+      return null;
+    }
+
+    // 2. Resolve Title & Rotating Copy (unless caller passed an explicit dynamic body or countdown)
+    let resolvedTitle = title || tpl?.title || catalogDef.title || 'SoulShuffle';
+    let resolvedBody = body || tpl?.body || '';
+
+    const shouldRotate = !options?.exactBody && Array.isArray(catalogDef.phrases) && catalogDef.phrases.length > 1;
+    if (shouldRotate) {
+      // Check if admin manually customized the template body away from default phrase[0]
+      const adminCustomizedBody = tpl?.body && tpl.body !== catalogDef.phrases[0] && tpl.body !== 'Custom notification message';
+      if (adminCustomizedBody && options?.preferAdminTemplate) {
+        resolvedBody = tpl.body;
+      } else {
+        const picked = pickRotatingPhrase(userId, type, catalogDef.phrases, resolvedBody);
+        resolvedBody = picked.text;
+      }
+    } else if (!resolvedBody && catalogDef.phrases?.length) {
+      resolvedBody = catalogDef.phrases[0];
+    }
+
+    // Bypass caps/quiet/bundling for Admin, Time-Critical, and forced sends
+    if (isAdminOrForced || notifClass === NOTIFICATION_CLASSES.TIME_CRITICAL) {
+      return deliverNotificationImmediate(userId, type, resolvedTitle, resolvedBody, data, options);
+    }
+
+    // Fetch user timezone + check quiet hours & daily caps
+    let userTz = rules.default_timezone || 'Asia/Kolkata';
+    try {
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('preferences')
+        .eq('id', userId)
+        .maybeSingle();
+      const prefs = typeof prof?.preferences === 'string'
+        ? (() => { try { return JSON.parse(prof.preferences); } catch { return {}; } })()
+        : (prof?.preferences || {});
+      if (prefs?.timezone) userTz = prefs.timezone;
+      if (prefs?.notifications === false && !options?.bypassUserPref) {
+        return null;
+      }
+    } catch {}
+
+    // 3. Quiet Hours (11 PM - 8 AM local time) -> Queue for 8:00 AM delivery
+    if (!options?.skipQuietHours && isInQuietHours(rules, userTz)) {
+      return queueForQuietHours(userId, type, resolvedTitle, resolvedBody, data);
+    }
+
+    // 4. Class-Based Volume Caps & Cooldown
+    if (notifClass === NOTIFICATION_CLASSES.UNSOLICITED) {
+      // 30-min cooldown between unsolicited pings to same user
+      const cooldownMs = (rules.user_cooldown_minutes ?? 30) * 60 * 1000;
+      const lastSent = lastUserNonCriticalSentAt.get(userId);
+      if (cooldownMs > 0 && lastSent && Date.now() - lastSent < cooldownMs && !catalogDef.isAnchor) {
+        return null;
+      }
+
+      // Count today's unsolicited notifications
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const { dateStr: todayLocal } = getLocalTimeParts(userTz);
+      const { data: recentRows } = await supabase
+        .from('notifications')
+        .select('type, created_at, data')
+        .eq('user_id', userId)
+        .gte('created_at', since24h);
+
+      let unsolicitedToday = 0;
+      let anchorsFiredToday = 0;
+      (recentRows || []).forEach((r) => {
+        const { dateStr } = getLocalTimeParts(userTz, new Date(r.created_at));
+        if (dateStr !== todayLocal) return;
+        const rDef = NOTIFICATION_CATALOG[r.type];
+        if (rDef?.class === NOTIFICATION_CLASSES.UNSOLICITED) {
+          unsolicitedToday += 1;
+          if (rDef.isAnchor) anchorsFiredToday += 1;
+        }
+      });
+
+      const plannedAnchors = (rules.daily_love_fact_enabled ? 1 : 0) + (rules.evening_play_nudge_enabled ? 1 : 0);
+      const remainingAnchors = Math.max(0, plannedAnchors - anchorsFiredToday);
+      const cap = Number(rules.unsolicited_daily_cap ?? 3);
+
+      // Reserve slots for unspent anchors so Love Fact & Evening Nudge always fit in cap
+      const effectiveUsed = catalogDef.isAnchor ? unsolicitedToday : unsolicitedToday + remainingAnchors;
+      if (effectiveUsed >= cap) {
+        return null;
+      }
+    }
+
+    if (notifClass === NOTIFICATION_CLASSES.MILESTONE && catalogDef.specialEmotional) {
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const { dateStr: todayLocal } = getLocalTimeParts(userTz);
+      const { data: recentMilestones } = await supabase
+        .from('notifications')
+        .select('type, created_at')
+        .eq('user_id', userId)
+        .in('type', ['TOP_COUPLES_TIER', 'MONTHLY_JOURNEY'])
+        .gte('created_at', since24h);
+
+      const specialToday = (recentMilestones || []).filter(
+        (r) => getLocalTimeParts(userTz, new Date(r.created_at)).dateStr === todayLocal
+      ).length;
+
+      if (specialToday >= Number(rules.milestone_special_daily_cap ?? 1)) {
+        return null;
+      }
+    }
+
+    // 5. Bundling Engine (Solo fires immediately; Mergeable buffers 60-90s)
+    if (tier === NOTIFICATION_TIERS.MERGEABLE && !options?.immediate && Number(rules.bundling_window_seconds) > 0) {
+      let buf = userBundleBuffers.get(userId);
+      if (!buf) {
+        const windowMs = Number(rules.bundling_window_seconds || 75) * 1000;
+        const timer = setTimeout(() => {
+          flushUserBundle(userId).catch(() => {});
+        }, windowMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        buf = { timer, events: [] };
+        userBundleBuffers.set(userId, buf);
+      }
+      buf.events.push({ type, title: resolvedTitle, body: resolvedBody, data, options });
+      return { bundled: true, queued_count: buf.events.length, type };
+    }
+
+    return deliverNotificationImmediate(userId, type, resolvedTitle, resolvedBody, data, options);
+  } catch (err) {
+    console.error('[NotificationService] createNotification error:', err.message);
     return null;
   }
 };
@@ -410,8 +761,9 @@ const savePushToken = async (userId, tokenInput) => {
   const cleanExpo = typeof payload.pushToken === 'string' ? payload.pushToken.trim() : null;
   const cleanFcm = typeof payload.fcmToken === 'string' ? payload.fcmToken.trim() : null;
   const cleanPlatform = typeof payload.platform === 'string' ? payload.platform.trim() : null;
+  const cleanTimezone = typeof payload.timezone === 'string' ? payload.timezone.trim() : null;
 
-  if (!cleanExpo && !cleanFcm) return null;
+  if (!cleanExpo && !cleanFcm && !cleanTimezone) return null;
 
   try {
     const { data: profile } = await supabase
@@ -430,6 +782,7 @@ const savePushToken = async (userId, tokenInput) => {
       ...(cleanExpo ? { push_token: cleanExpo } : {}),
       ...(cleanFcm ? { fcm_token: cleanFcm } : {}),
       ...(cleanPlatform ? { push_platform: cleanPlatform } : {}),
+      ...(cleanTimezone ? { timezone: cleanTimezone } : {}),
       push_updated_at: new Date().toISOString(),
     };
 
@@ -584,6 +937,13 @@ const removePushToken = async (userId, pushToken, fcmToken = null) => {
 module.exports = {
   removePushToken,
   createNotification,
+  deliverNotificationImmediate,
+  flushUserBundle,
+  flushQuietHourQueues,
+  getLocalTimeParts,
+  isInQuietHours,
+  formatCountdownTimeLeft,
+  pickRotatingPhrase,
   savePushToken,
   sendExpoPushNotification,
   sendFcmPushNotification,
