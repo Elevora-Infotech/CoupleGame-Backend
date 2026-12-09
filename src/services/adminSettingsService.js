@@ -624,8 +624,8 @@ const DEFAULT_MEMBERSHIP_PLANS = {
   monthly: {
     id: 'monthly',
     name: 'Monthly VIP Pass',
-    price: '₹99',
-    price_numeric: 99,
+    price: '₹299',
+    price_numeric: 299,
     period: '/ month',
     badge: 'MOST POPULAR',
     savings: 'Full 30-Day Room Access & All 700+ Cards',
