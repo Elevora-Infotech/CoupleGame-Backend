@@ -43,6 +43,7 @@ const {
 // ─────────────────────────────────────────────────────────────
 let cachedFcmAuth = null;
 let cachedFcmProjectId = null;
+let warnedMissingFcmConfig = false;
 
 const getFcmClientConfig = () => {
   if (cachedFcmAuth && cachedFcmProjectId) {
@@ -62,6 +63,7 @@ const getFcmClientConfig = () => {
     const candidatePaths = [
       process.env.FIREBASE_SERVICE_ACCOUNT_PATH,
       path.resolve(__dirname, '../../firebase-service-account.json'),
+      path.resolve(process.cwd(), 'firebase-service-account.json'),
     ].filter(Boolean);
 
     for (const filePath of candidatePaths) {
@@ -77,6 +79,15 @@ const getFcmClientConfig = () => {
   }
 
   if (!credentials || !credentials.project_id || !credentials.client_email || !credentials.private_key) {
+    if (!warnedMissingFcmConfig) {
+      warnedMissingFcmConfig = true;
+      console.error(
+        '[NotificationService] Direct FCM v1 NOT configured on this server: no valid Firebase service account found ' +
+        '(checked FIREBASE_SERVICE_ACCOUNT_JSON env, FIREBASE_SERVICE_ACCOUNT_PATH env, backend-root firebase-service-account.json). ' +
+        'Android push via Expo fallback will fail with InvalidCredentials for legacy ExponentPushToken[s]. ' +
+        'Fix: copy the EXISTING firebase-service-account.json to the backend root on this server (no new key needed) and restart.'
+      );
+    }
     return null;
   }
 
@@ -85,6 +96,7 @@ const getFcmClientConfig = () => {
     credentials,
     scopes: ['https://www.googleapis.com/auth/firebase.messaging'],
   });
+  console.log(`[NotificationService] Direct FCM v1 configured for project ${cachedFcmProjectId}`);
 
   return { auth: cachedFcmAuth, projectId: cachedFcmProjectId };
 };
@@ -223,12 +235,21 @@ const sendExpoPushNotification = async (pushToken, title, body, data = {}) => {
       badge: 1,
     };
 
+    const expoHeaders = {
+      'Accept': 'application/json',
+      'Accept-Encoding': 'gzip, deflate',
+      'Content-Type': 'application/json',
+    };
+    // Expo can only resolve the project's FCM credentials for an authenticated
+    // project owner. Without this header it cannot retrieve the FCM server key
+    // for the recipient's app (InvalidCredentials). Uses the EXISTING Expo
+    // access token from env when set — no new credential is created here.
+    if (process.env.EXPO_ACCESS_TOKEN) {
+      expoHeaders.Authorization = `Bearer ${process.env.EXPO_ACCESS_TOKEN}`;
+    }
+
     const response = await axios.post('https://exp.host/--/api/v2/push/send', payload, {
-      headers: {
-        'Accept': 'application/json',
-        'Accept-Encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
+      headers: expoHeaders,
       timeout: 8000,
     });
 
@@ -239,6 +260,13 @@ const sendExpoPushNotification = async (pushToken, title, body, data = {}) => {
         `[NotificationService] Expo push rejected for ${token.substring(0, 25)}... [${ticketErrCode}]:`,
         ticket.message
       );
+      if (ticketErrCode === 'InvalidCredentials') {
+        console.error(
+          '[NotificationService] Hint: Expo could not retrieve the FCM server key for this token. ' +
+          'Android push should go via Direct FCM v1 (existing firebase-service-account.json on the server); ' +
+          'Expo fallback needs EXPO_ACCESS_TOKEN env + FCM credentials uploaded under the same EAS project as the token.'
+        );
+      }
       return {
         ok: false,
         provider: 'expo',
@@ -292,9 +320,13 @@ const deliverRemotePush = async (userId, title, body, data = {}) => {
     let staleChanged = false;
     const updatedPrefs = { ...prefs };
 
+    const pushPlatform = String(prefs?.push_platform || '').toLowerCase();
+    const isAndroid = pushPlatform === 'android';
+
     // 1. Try Direct FCM HTTP v1 first if native FCM token exists
+    let fcmRes = null;
     if (fcmToken) {
-      const fcmRes = await sendFcmPushNotification(fcmToken, title, body, data);
+      fcmRes = await sendFcmPushNotification(fcmToken, title, body, data);
       result.fcm = fcmRes;
       if (fcmRes.ok) {
         result.delivered = true;
@@ -306,15 +338,38 @@ const deliverRemotePush = async (userId, title, body, data = {}) => {
       }
     }
 
-    // 2. Fallback to Expo Push Service if Expo token exists
+    // 2. Fallback to Expo Push Service if Expo token exists.
+    // Android exception: when a native FCM token exists but the server has no
+    // service account, the Expo fallback cannot succeed for legacy
+    // ExponentPushToken[s] (InvalidCredentials: FCM server key not retrievable)
+    // unless an EXPO_ACCESS_TOKEN is configured. Skip it instead of spamming a
+    // guaranteed failure — the missing-config error above states the fix.
     if (pushToken) {
-      const expoRes = await sendExpoPushNotification(pushToken, title, body, data);
-      result.expo = expoRes;
-      if (expoRes.ok) {
-        result.delivered = true;
-      } else if (expoRes.unregistered) {
-        delete updatedPrefs.push_token;
-        staleChanged = true;
+      const skipExpoForAndroid =
+        isAndroid &&
+        !!fcmToken &&
+        fcmRes?.skipped &&
+        fcmRes.reason === 'missing_firebase_service_account' &&
+        !process.env.EXPO_ACCESS_TOKEN;
+
+      if (skipExpoForAndroid) {
+        result.expo = {
+          ok: false,
+          skipped: true,
+          reason: 'expo_fallback_skipped_android_fcm_config_missing',
+        };
+        console.error(
+          '[NotificationService] Skipping Expo fallback for Android: native FCM token present but service account missing on this server (and no EXPO_ACCESS_TOKEN env). Deploy the existing firebase-service-account.json to the backend root and restart.'
+        );
+      } else {
+        const expoRes = await sendExpoPushNotification(pushToken, title, body, data);
+        result.expo = expoRes;
+        if (expoRes.ok) {
+          result.delivered = true;
+        } else if (expoRes.unregistered) {
+          delete updatedPrefs.push_token;
+          staleChanged = true;
+        }
       }
     }
 
