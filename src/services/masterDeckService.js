@@ -22,6 +22,7 @@
 
 const { supabase } = require('../db/supabase');
 const { grantDeflectCards } = require('./deflectService');
+const { selectBalancedUniqueCards } = require('../utils/balancedCardSelection');
 
 const throwError = (message, status = 500) => {
   const err = new Error(message);
@@ -29,24 +30,14 @@ const throwError = (message, status = 500) => {
   throw err;
 };
 
-// Fisher-Yates shuffle (same as purchaseService for consistency)
-const shuffle = (arr) => {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-};
-
 // ─────────────────────────────────────────────────────────────
-// 80/20 Card Selection from a Master Deck Pool
+// 100% Unique + Category-Balanced Selection from Master Deck
 //
-// newCards = cards user has NEVER received from this master deck
-// oldCards = cards user has received before from this master deck
-// Returns exactly `count` card IDs.
+// Preserves 100% unique rule (unseen first, old only after exhausted)
+// + partner room exclusion, while balancing evenly across categories
+// (at most 1 card difference between categories when supply allows).
 // ─────────────────────────────────────────────────────────────
-const selectFromMasterDeck = async (userId, deckId, count) => {
+const selectFromMasterDeck = async (userId, deckId, count, roomId = null) => {
   // Cards user already received from THIS master deck (across all rooms)
   const { data: ownedRows } = await supabase
     .from('user_card_deck')
@@ -56,18 +47,29 @@ const selectFromMasterDeck = async (userId, deckId, count) => {
 
   const ownedSet = new Set((ownedRows || []).map(r => r.card_id));
 
-  // All cards available in this master deck pool
+  // Exclude cards already in partner's deck for the same room
+  const partnerCardSet = new Set();
+  if (roomId) {
+    const { data: partnerRows } = await supabase
+      .from('user_card_deck')
+      .select('card_id')
+      .eq('room_id', roomId)
+      .neq('user_id', userId);
+    (partnerRows || []).forEach(r => partnerCardSet.add(r.card_id));
+  }
+
+  // All cards available in this master deck pool (with category_id for balancing)
   const { data: poolRows, error } = await supabase
     .from('master_deck_cards')
-    .select('card_id, cards(id, name, deflect_action, is_active, card_categories(is_active))')
+    .select('card_id, cards(id, name, category_id, deflect_action, is_active, card_categories(is_active))')
     .eq('deck_id', deckId);
 
   if (error) throwError('Failed to fetch master deck cards: ' + error.message, 500);
 
   // Only distribute regular (non-deflect) active cards that belong to an active category
-  const pool = (poolRows || []).filter(r => 
-    r.cards?.is_active && 
-    !r.cards?.deflect_action && 
+  const pool = (poolRows || []).filter(r =>
+    r.cards?.is_active &&
+    !r.cards?.deflect_action &&
     r.cards?.card_categories?.is_active !== false
   );
 
@@ -76,49 +78,14 @@ const selectFromMasterDeck = async (userId, deckId, count) => {
     return [];
   }
 
-  const newCards = pool.filter(r => !ownedSet.has(r.card_id));
-  const oldCards = pool.filter(r =>  ownedSet.has(r.card_id));
-
-  // Edge case: user received all cards in pool → full repeat
-  if (newCards.length === 0) {
-    return shuffle(oldCards).slice(0, count).map(r => r.card_id);
-  }
-
-  // Cap count to pool size — can never give more cards than are in the pool
-  const effectiveCount = Math.min(count, pool.length);
-
-  // 80/20 split
-  const targetNew = Math.ceil(effectiveCount * 0.80);
-  const targetOld = effectiveCount - targetNew;
-
-  const shuffledNew = shuffle(newCards);
-  const shuffledOld = shuffle(oldCards);
-
-  const selectedNew = shuffledNew.slice(0, targetNew);
-  const selectedOld = shuffledOld.slice(0, Math.min(targetOld, shuffledOld.length));
-
-  let result = [...selectedNew, ...selectedOld];
-
-  // ── Gap Fill (Step 1): try extra NEW cards first ──────────────
-  if (result.length < effectiveCount) {
-    const gap      = effectiveCount - result.length;
-    const extraNew = shuffledNew.slice(selectedNew.length, selectedNew.length + gap);
-    result = [...result, ...extraNew];
-  }
-
-  // ── Gap Fill (Step 2): fill remaining gap with OLD cards ──────
-  // This handles the case where the user has already received most
-  // cards from this pool (returning user) and new cards are exhausted.
-  if (result.length < effectiveCount) {
-    const stillNeeded = effectiveCount - result.length;
-    const usedOldCount = selectedOld.length;
-    const extraOld = shuffledOld.slice(usedOldCount, usedOldCount + stillNeeded);
-    result = [...result, ...extraOld];
-  }
-
-  // Final safety trim
-  return result.slice(0, effectiveCount).map(r => r.card_id);
-
+  return selectBalancedUniqueCards({
+    poolRows: pool,
+    ownedSet,
+    partnerCardSet,
+    count,
+    getCardId: (r) => r.card_id,
+    getCategoryId: (r) => r.cards?.category_id,
+  });
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -170,8 +137,8 @@ const grantFreeCards = async (userId, roomId, planType) => {
     return;
   }
 
-  // Select cards using 80/20 algorithm
-  const cardIds = await selectFromMasterDeck(userId, deck.id, deck.card_count);
+  // Select 100% unique, partner-safe, category-balanced cards
+  const cardIds = await selectFromMasterDeck(userId, deck.id, deck.card_count, roomId);
 
   if (!cardIds.length) {
     console.error(`[MasterDeck] No cards selected for user ${userId} (pool may be empty). Admin must add cards to the ${planType} master deck.`);

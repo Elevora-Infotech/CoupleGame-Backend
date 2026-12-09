@@ -18,6 +18,7 @@
 'use strict';
 
 const { supabase } = require('../db/supabase');
+const { selectBalancedUniqueCards } = require('../utils/balancedCardSelection');
 
 // ─── Helper ──────────────────────────────────────────────────
 const throwError = (message, status = 500) => {
@@ -27,24 +28,13 @@ const throwError = (message, status = 500) => {
 };
 
 // ─────────────────────────────────────────────────────────────
-// Fisher-Yates Shuffle (cryptographically fair random order)
-// ─────────────────────────────────────────────────────────────
-const shuffle = (arr) => {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-};
-
-// ─────────────────────────────────────────────────────────────
-// 80/20 Card Selection Algorithm
+// 100% Unique + Partner-Safe + Category-Balanced Card Selection
 //
 // Rules:
 //   - 100% UNIQUE CARDS: always select unseen/new cards first (no 80/20 repeat)
 //   - Exclude cards already in partner's deck for the same room (if roomId provided)
 //   - Only when user has exhausted ALL unseen cards in the bundle, allow repeat from old pool
+//   - Balance evenly across categories (at most 1 card diff when supply allows)
 //   - Total returned is ALWAYS up to cardCount
 // ─────────────────────────────────────────────────────────────
 const selectCardsForUser = async (userId, bundleId, cardCount, roomId = null) => {
@@ -69,13 +59,14 @@ const selectCardsForUser = async (userId, bundleId, cardCount, roomId = null) =>
     (partnerRows || []).forEach(r => partnerCardSet.add(r.card_id));
   }
 
-  // STEP 2: Full pool of cards available in this bundle
+  // STEP 2: Full pool of cards available in this bundle (including category_id for balancing)
   // Filter out cards that are inactive OR belong to inactive categories
   const { data: poolRows, error: poolErr } = await supabase
     .from('bundle_cards')
     .select(`
       card_id,
       cards!inner (
+        category_id,
         is_active,
         card_categories!inner ( is_active )
       )
@@ -86,28 +77,15 @@ const selectCardsForUser = async (userId, bundleId, cardCount, roomId = null) =>
 
   if (poolErr || !poolRows?.length) throwError('Bundle has no active cards to allocate.', 400);
 
-  // STEP 3: Classify into new vs old, and prioritize cards NOT held by partner in same room
-  const newCards = poolRows.filter(bc => !ownedSet.has(bc.card_id));
-  const oldCards = poolRows.filter(bc =>  ownedSet.has(bc.card_id));
-
-  const newNotPartner = shuffle(newCards.filter(bc => !partnerCardSet.has(bc.card_id)));
-  const newInPartner  = shuffle(newCards.filter(bc =>  partnerCardSet.has(bc.card_id)));
-  const oldNotPartner = shuffle(oldCards.filter(bc => !partnerCardSet.has(bc.card_id)));
-  const oldInPartner  = shuffle(oldCards.filter(bc =>  partnerCardSet.has(bc.card_id)));
-
-  // Priority order:
-  // 1) New cards not in partner's deck
-  // 2) New cards (even if in partner's deck, only if unique non-partner new cards ran out)
-  // 3) Old cards not in partner's deck (only when ALL new cards are exhausted)
-  // 4) Old cards in partner's deck (final fallback when pool is completely exhausted)
-  const orderedPool = [
-    ...newNotPartner,
-    ...newInPartner,
-    ...oldNotPartner,
-    ...oldInPartner,
-  ];
-
-  return orderedPool.slice(0, cardCount).map(bc => bc.card_id);
+  // STEP 3: 100% unique + partner-exclusion + balanced across categories
+  return selectBalancedUniqueCards({
+    poolRows,
+    ownedSet,
+    partnerCardSet,
+    count: cardCount,
+    getCardId: (bc) => bc.card_id,
+    getCategoryId: (bc) => bc.cards?.category_id,
+  });
 };
 
 
@@ -207,7 +185,7 @@ const processWebhookPurchase = async (webhookBody) => {
   if (purchaseErr) throwError('Failed to create purchase record.', 500);
 
   // STEP 4: Run 100% unique card selection algorithm (excluding partner's room cards)
-  const selectedCardIds = await selectCardsForUser(userId, bundleId, cardCount, roomId);
+  const selectedCardIds = await selectCardsForUser(userId, bundleId, cardCount, activeRoomId);
 
   if (!selectedCardIds.length) throwError('No cards could be selected.', 500);
 

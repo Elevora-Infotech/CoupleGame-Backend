@@ -298,13 +298,20 @@ const joinRoom = async (partnerId, code) => {
         throw err;
     }
 
-    // 9. Automatically grant free cards for BOTH users based on plan type:
+    // 9. Automatically grant free cards sequentially so partner sees host's room cards
+    //    and both users receive distinct, 100% unique, category-balanced decks:
     //    7_DAYS  → 7 regular cards from 7-day master deck + 1 deflect card
     //    30_DAYS → 30 regular cards from 30-day master deck + 5 deflect cards
-    await Promise.allSettled([
-        grantFreeCards(room.host_id, updatedRoom.id, room.expiry_type),
-        grantFreeCards(partnerId,    updatedRoom.id, room.expiry_type),
-    ]);
+    try {
+        await grantFreeCards(room.host_id, updatedRoom.id, room.expiry_type);
+    } catch (e) {
+        console.warn('[Room] Host grantFreeCards warning:', e.message);
+    }
+    try {
+        await grantFreeCards(partnerId, updatedRoom.id, room.expiry_type);
+    } catch (e) {
+        console.warn('[Room] Partner grantFreeCards warning:', e.message);
+    }
 
     // ── Notify host: partner has joined, game is now ACTIVE ────────
     await createNotification(
