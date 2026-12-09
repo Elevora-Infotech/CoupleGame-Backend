@@ -854,34 +854,50 @@ const checkCompletionMilestones = async () => {
   }
 };
 
+// Overlap guard: if a tick is still running (slow/hung DB), skip the next one
+// instead of piling up concurrent scans that exhaust the connection pool.
+const runningJobs = new Set();
+const guardJob = (name, fn) => async () => {
+  if (runningJobs.has(name)) {
+    console.warn('[Scheduler] Skipping overlapping run of ' + name);
+    return;
+  }
+  runningJobs.add(name);
+  try {
+    await fn();
+  } finally {
+    runningJobs.delete(name);
+  }
+};
+
 const startScheduledJobs = () => {
   if (schedulerStarted) return;
   schedulerStarted = true;
   console.log('[Scheduler] Starting v3.0 notification & daily engagement scheduler...');
 
   // 1-minute tick: quiet-hour flush + Daily Love Fact (12:30 PM) + Evening Nudge (9:00 PM)
-  setInterval(runDailyEngagementTick, MINUTE);
+  setInterval(guardJob('dailyEngagement', runDailyEngagementTick), MINUTE);
 
   // 5-minute tick: Countdown clocks (T1/T2/T3) + Card reminders + Expiry checks
-  setInterval(checkCountdownsAndExpiry, 5 * MINUTE);
+  setInterval(guardJob('countdowns', checkCountdownsAndExpiry), 5 * MINUTE);
 
   // 1-hour tick: Inactivity escalation (Day 1/3/7) + Partner quiet
-  setInterval(checkInactivityNudges, HOUR);
+  setInterval(guardJob('inactivity', checkInactivityNudges), HOUR);
 
   // 6-hour tick: Streaks, Completion milestones, Level up
-  setInterval(checkStreaks, 6 * HOUR);
-  setInterval(checkCompletionMilestones, 6 * HOUR);
+  setInterval(guardJob('streaks', checkStreaks), 6 * HOUR);
+  setInterval(guardJob('completion', checkCompletionMilestones), 6 * HOUR);
 
   // 24-hour tick: Weekly recap & Relationship milestones
-  setInterval(sendWeeklyRecap, DAY);
-  setInterval(checkRelationshipMilestones, DAY);
+  setInterval(guardJob('weeklyRecap', sendWeeklyRecap), DAY);
+  setInterval(guardJob('relationship', checkRelationshipMilestones), DAY);
 
   // Initial warmup sweep
-  runDailyEngagementTick();
-  checkCountdownsAndExpiry();
-  checkStreaks();
-  checkCompletionMilestones();
-  checkRelationshipMilestones();
+  guardJob('dailyEngagement', runDailyEngagementTick)();
+  guardJob('countdowns', checkCountdownsAndExpiry)();
+  guardJob('streaks', checkStreaks)();
+  guardJob('completion', checkCompletionMilestones)();
+  guardJob('relationship', checkRelationshipMilestones)();
 
   console.log('[Scheduler] All v3.0 notification jobs started.');
 };
