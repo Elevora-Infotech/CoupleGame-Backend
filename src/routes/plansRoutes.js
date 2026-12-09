@@ -9,6 +9,8 @@ const express = require('express');
 const router = express.Router();
 const { getMembershipPlansAndFeatures } = require('../services/adminSettingsService');
 const couponController = require('../controllers/couponController');
+const { authenticate } = require('../middlewares/authMiddleware');
+const { couponLimiter } = require('../middlewares/rateLimitMiddleware');
 
 /**
  * @route   GET /api/v1/plans/membership
@@ -43,6 +45,6 @@ router.get('/membership', async (req, res, next) => {
   }
 });
 
-router.post('/validate-coupon', couponController.validateCoupon);
+router.post('/validate-coupon', authenticate, couponLimiter, couponController.validateCoupon);
 
 module.exports = router;

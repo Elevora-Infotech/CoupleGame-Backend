@@ -114,22 +114,25 @@ const deleteCoupon = async (id) => {
 
 const validateCoupon = async ({ code, basePrice = BASE_JOURNEY_PRICE }) => {
   const cleanCode = normalizeCode(code);
-  if (!cleanCode) throwError('Please enter a coupon code.', 400);
+  // Reject malformed codes immediately before hitting DB
+  if (!/^[A-Z0-9_-]{3,24}$/.test(cleanCode)) {
+    throwError('Invalid or expired coupon code.', 400);
+  }
 
   const { data: coupon, error } = await supabase
     .from('coupons')
-    .select('*')
+    .select('id, code, discount_percent, max_uses, used_count, expires_at, is_active')
     .eq('code', cleanCode)
+    .eq('is_active', true)
     .maybeSingle();
 
-  if (error) throwError(error.message, 400);
-  if (!coupon) throwError('Invalid coupon code.', 404);
-  if (!coupon.is_active) throwError('This coupon is currently inactive.', 400);
+  if (error) throwError('Unable to validate coupon.', 400);
+  if (!coupon) throwError('Invalid or expired coupon code.', 400);
   if (coupon.expires_at && new Date(coupon.expires_at).getTime() <= Date.now()) {
-    throwError('This coupon has expired.', 400);
+    throwError('Invalid or expired coupon code.', 400);
   }
   if (coupon.max_uses !== null && coupon.used_count >= coupon.max_uses) {
-    throwError('This coupon has reached its maximum usage limit.', 400);
+    throwError('Invalid or expired coupon code.', 400);
   }
 
   return {

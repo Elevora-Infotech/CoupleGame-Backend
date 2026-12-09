@@ -31,7 +31,22 @@ const authLimiter = rateLimit({
   }
 });
 
+/**
+ * Strict anti-brute-force limiter for coupon code validation (10 attempts per 5 minutes)
+ */
+const couponLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    status: 'error',
+    message: 'Too many coupon attempts. Please wait a few minutes and try again.'
+  }
+});
+
 module.exports = {
   apiLimiter,
-  authLimiter
+  authLimiter,
+  couponLimiter
 };
