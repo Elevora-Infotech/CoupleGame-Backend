@@ -586,7 +586,7 @@ const checkStreaks = async () => {
           .select('*', { count: 'exact', head: true })
           .eq('room_id', room.id)
           .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .in('status', ['COMPLETED'])
           .gte('confirmed_at', yesterday);
 
         const { count: yesterdayCount } = await supabase
@@ -594,7 +594,7 @@ const checkStreaks = async () => {
           .select('*', { count: 'exact', head: true })
           .eq('room_id', room.id)
           .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .in('status', ['COMPLETED'])
           .gte('confirmed_at', twoDaysAgo)
           .lt('confirmed_at', yesterday);
 
@@ -643,7 +643,7 @@ const checkStreaks = async () => {
           .select('*', { count: 'exact', head: true })
           .eq('room_id', room.id)
           .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .in('status', ['COMPLETED'])
           .lt('confirmed_at', twoDaysAgo);
 
         if (twoDaysCount >= 1 && yesterdayCount === 0 && todayCount === 0) {
@@ -679,7 +679,7 @@ const sendWeeklyRecap = async () => {
         .from('room_card_sends')
         .select('*', { count: 'exact', head: true })
         .eq('room_id', room.id)
-        .in('status', ['COMPLETED', 'CONFIRMED'])
+        .in('status', ['COMPLETED'])
         .gte('confirmed_at', weekAgo);
 
       for (const userId of userIds) {
@@ -755,7 +755,7 @@ const checkCompletionMilestones = async () => {
           .from('room_card_sends')
           .select('*', { count: 'exact', head: true })
           .eq('room_id', room.id)
-          .in('status', ['COMPLETED', 'CONFIRMED'])
+          .in('status', ['COMPLETED'])
           .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
 
         if (!total || total === 0) continue;
