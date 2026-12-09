@@ -569,8 +569,11 @@ const checkStreaks = async () => {
   try {
     const rules = await getNotificationRules();
     const now = new Date();
-    const yesterday = new Date(now - DAY).toISOString();
-    const twoDaysAgo = new Date(now - 2 * DAY).toISOString();
+    const dayStr = (d) => d.toISOString().slice(0, 10);
+    const todayStr = dayStr(now);
+    const prevDayStr = (s) => dayStr(new Date(new Date(s + 'T00:00:00.000Z').getTime() - DAY));
+    const yesterdayStr = prevDayStr(todayStr);
+    const dayStartIso = new Date(todayStr + 'T00:00:00.000Z').toISOString();
 
     const { data: activeRooms } = await supabase
       .from('rooms')
@@ -581,45 +584,46 @@ const checkStreaks = async () => {
       const userIds = [room.host_id, room.partner_id].filter(Boolean);
 
       for (const userId of userIds) {
-        const { count: todayCount } = await supabase
+        // Streak is derived from completed-card history (no counter column needed)
+        const { data: sends } = await supabase
           .from('room_card_sends')
-          .select('*', { count: 'exact', head: true })
+          .select('confirmed_at')
           .eq('room_id', room.id)
-          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-          .in('status', ['COMPLETED'])
-          .gte('confirmed_at', yesterday);
+          .or('sender_id.eq.' + userId + ',receiver_id.eq.' + userId)
+          .eq('status', 'COMPLETED')
+          .not('confirmed_at', 'is', null)
+          .order('confirmed_at', { ascending: false })
+          .limit(120);
 
-        const { count: yesterdayCount } = await supabase
-          .from('room_card_sends')
-          .select('*', { count: 'exact', head: true })
-          .eq('room_id', room.id)
-          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-          .in('status', ['COMPLETED'])
-          .gte('confirmed_at', twoDaysAgo)
-          .lt('confirmed_at', yesterday);
+        const dates = new Set((sends || []).map((s) => dayStr(new Date(s.confirmed_at))));
+        const hasToday = dates.has(todayStr);
+        const hasYesterday = dates.has(yesterdayStr);
+        const streakEndingAt = (endStr) => {
+          let streak = 0;
+          let cur = endStr;
+          while (dates.has(cur)) { streak += 1; cur = prevDayStr(cur); }
+          return streak;
+        };
+        const currentStreak = hasToday ? streakEndingAt(todayStr) : hasYesterday ? streakEndingAt(yesterdayStr) : 0;
 
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('streak_days, preferences')
-          .eq('id', userId)
-          .single();
+        if (hasYesterday && !hasToday) {
+          const { count: alreadyRisk } = await supabase
+            .from('notifications')
+            .select('*', { count: 'exact', head: true })
+            .eq('user_id', userId)
+            .eq('type', 'STREAK_AT_RISK')
+            .gte('created_at', dayStartIso);
 
-        if (todayCount >= 1 && yesterdayCount >= 1) {
-          const streakDays = (profile?.streak_days || 0) + 1;
-          await supabase.from('profiles').update({ streak_days: streakDays }).eq('id', userId);
-
-          if (streakDays % 7 === 0) {
-            await createNotification(userId, 'DAILY_STREAK_MILESTONE', null, null, {
-              room_id: room.id,
-              streak_days: streakDays,
-            });
+          if (!alreadyRisk) {
+            await createNotification(userId, 'STREAK_AT_RISK', null, null, { room_id: room.id });
           }
-        }
 
-        if (yesterdayCount >= 1 && todayCount === 0) {
-          await createNotification(userId, 'STREAK_AT_RISK', null, null, { room_id: room.id });
-
-          // Also evaluate Tier-1 COUNTDOWN_STREAK against local day end
+          // Tier-1 COUNTDOWN_STREAK against local day end (self-deduping)
+          const { data: profile } = await supabase
+            .from('profiles')
+            .select('preferences')
+            .eq('id', userId)
+            .single();
           const tz = profile?.preferences?.timezone || rules.default_timezone || 'Asia/Kolkata';
           const { hour, minute, dateStr } = getLocalTimeParts(tz, now);
           const elapsedDayMs = (hour * 60 + minute) * MINUTE;
@@ -629,7 +633,7 @@ const checkStreaks = async () => {
           await evaluateCountdown({
             userId,
             type: 'COUNTDOWN_STREAK',
-            entityId: `${userId}:${dateStr}`,
+            entityId: userId + ':' + dateStr,
             startTimeMs: dayStartMs,
             endTimeMs: dayEndMs,
             steps: rules.countdown_t1_steps || [50, 80, 95],
@@ -638,22 +642,42 @@ const checkStreaks = async () => {
           });
         }
 
-        const { count: twoDaysCount } = await supabase
-          .from('room_card_sends')
-          .select('*', { count: 'exact', head: true })
-          .eq('room_id', room.id)
-          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-          .in('status', ['COMPLETED'])
-          .lt('confirmed_at', twoDaysAgo);
+        // Daily streak milestone every 7 days (deduped via notifications history)
+        if (currentStreak >= 7 && currentStreak % 7 === 0) {
+          const { count: alreadyMilestone } = await supabase
+            .from('notifications')
+            .select('*', { count: 'exact', head: true })
+            .eq('user_id', userId)
+            .eq('type', 'DAILY_STREAK_MILESTONE')
+            .eq('data->>streak_days', String(currentStreak));
 
-        if (twoDaysCount >= 1 && yesterdayCount === 0 && todayCount === 0) {
-          const lostStreak = profile?.streak_days || 0;
-          if (lostStreak > 0) {
-            await supabase.from('profiles').update({ streak_days: 0 }).eq('id', userId);
-            await createNotification(userId, 'STREAK_LOST', null, null, {
+          if (!alreadyMilestone) {
+            await createNotification(userId, 'DAILY_STREAK_MILESTONE', null, null, {
               room_id: room.id,
-              lost_streak: lostStreak,
+              streak_days: currentStreak,
             });
+          }
+        }
+
+        // Streak lost: no activity today or yesterday after a previous streak
+        if (!hasToday && !hasYesterday && dates.size > 0) {
+          const lastDateStr = [...dates].sort().pop();
+          const gapStreak = streakEndingAt(lastDateStr);
+          const lastTs = (sends || [])[0]?.confirmed_at;
+          if (gapStreak >= 1 && lastTs) {
+            const { count: alreadyLost } = await supabase
+              .from('notifications')
+              .select('*', { count: 'exact', head: true })
+              .eq('user_id', userId)
+              .eq('type', 'STREAK_LOST')
+              .gte('created_at', lastTs);
+
+            if (!alreadyLost) {
+              await createNotification(userId, 'STREAK_LOST', null, null, {
+                room_id: room.id,
+                lost_streak: gapStreak,
+              });
+            }
           }
         }
       }
@@ -698,7 +722,7 @@ const checkRelationshipMilestones = async () => {
   try {
     const { data: activeRooms } = await supabase
       .from('rooms')
-      .select('id, host_id, partner_id, created_at, expiry_type, milestone_notified_days')
+      .select('id, host_id, partner_id, created_at, expiry_type')
       .eq('status', 'ACTIVE');
 
     for (const room of (activeRooms || [])) {
@@ -707,23 +731,32 @@ const checkRelationshipMilestones = async () => {
       const milestones = [30, 60, 90, 180, 365];
 
       for (const milestone of milestones) {
-        if (daysActive >= milestone && !(room.milestone_notified_days || []).includes(milestone)) {
-          const notifyIds = [room.host_id, room.partner_id];
-          for (const userId of notifyIds) {
-            if (milestone === 30 && room.expiry_type === '30_DAYS') {
-              await createNotification(userId, 'MONTHLY_JOURNEY', null, null, {
-                room_id: room.id,
-                milestone_days: 30,
-              });
-            } else {
-              await createNotification(userId, 'RELATIONSHIP_MILESTONE', null, null, {
-                room_id: room.id,
-                milestone_days: milestone,
-              });
-            }
+        if (daysActive < milestone) continue;
+
+        // Dedup via notifications history (no milestone column needed)
+        const { count: alreadySent } = await supabase
+          .from('notifications')
+          .select('*', { count: 'exact', head: true })
+          .eq('user_id', room.host_id)
+          .in('type', ['RELATIONSHIP_MILESTONE', 'MONTHLY_JOURNEY'])
+          .eq('data->>milestone_days', String(milestone))
+          .eq('data->>room_id', room.id);
+
+        if (alreadySent) continue;
+
+        const notifyIds = [room.host_id, room.partner_id];
+        for (const userId of notifyIds) {
+          if (milestone === 30 && room.expiry_type === '30_DAYS') {
+            await createNotification(userId, 'MONTHLY_JOURNEY', null, null, {
+              room_id: room.id,
+              milestone_days: 30,
+            });
+          } else {
+            await createNotification(userId, 'RELATIONSHIP_MILESTONE', null, null, {
+              room_id: room.id,
+              milestone_days: milestone,
+            });
           }
-          const updatedDays = [...(room.milestone_notified_days || []), milestone];
-          await supabase.from('rooms').update({ milestone_notified_days: updatedDays }).eq('id', room.id);
         }
       }
     }
@@ -739,6 +772,19 @@ const checkCompletionMilestones = async () => {
       .select('id, host_id, partner_id')
       .eq('status', 'ACTIVE');
 
+    const existsNotif = async (uid, type, dataEq) => {
+      let q = supabase
+        .from('notifications')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', uid)
+        .eq('type', type);
+      for (const [k, v] of Object.entries(dataEq)) {
+        q = q.eq('data->>' + k, String(v));
+      }
+      const { count } = await q;
+      return (count || 0) > 0;
+    };
+
     for (const room of (activeRooms || [])) {
       const userIds = [room.host_id, room.partner_id].filter(Boolean);
 
@@ -749,39 +795,33 @@ const checkCompletionMilestones = async () => {
           .from('room_card_sends')
           .select('*', { count: 'exact', head: true })
           .eq('room_id', room.id)
-          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
+          .or('sender_id.eq.' + userId + ',receiver_id.eq.' + userId);
 
         const { count: completed } = await supabase
           .from('room_card_sends')
           .select('*', { count: 'exact', head: true })
           .eq('room_id', room.id)
-          .in('status', ['COMPLETED'])
-          .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`);
+          .eq('status', 'COMPLETED')
+          .or('sender_id.eq.' + userId + ',receiver_id.eq.' + userId);
 
         if (!total || total === 0) continue;
         const rate = Math.floor((completed / total) * 100);
 
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('completion_milestone_notified, level')
-          .eq('id', userId)
-          .single();
-
+        // Completion-rate milestones (deduped via notifications history)
         const rMilestones = [25, 50, 75, 100];
         for (const m of rMilestones) {
-          if (rate >= m && !(profile?.completion_milestone_notified || []).includes(m)) {
-            await createNotification(userId, 'COMPLETION_RATE_MILESTONE', null, null, {
+          if (rate < m) continue;
+          if (await existsNotif(userId, 'COMPLETION_RATE_MILESTONE', { rate: m, room_id: room.id })) continue;
+
+          await createNotification(userId, 'COMPLETION_RATE_MILESTONE', null, null, {
+            room_id: room.id,
+            rate: m,
+          });
+          if (partnerId && !(await existsNotif(partnerId, 'PARTNER_HIT_MILESTONE', { rate: m, room_id: room.id }))) {
+            await createNotification(partnerId, 'PARTNER_HIT_MILESTONE', null, null, {
               room_id: room.id,
               rate: m,
             });
-            if (partnerId) {
-              await createNotification(partnerId, 'PARTNER_HIT_MILESTONE', null, null, {
-                room_id: room.id,
-                rate: m,
-              });
-            }
-            const updated = [...(profile?.completion_milestone_notified || []), m];
-            await supabase.from('profiles').update({ completion_milestone_notified: updated }).eq('id', userId);
           }
         }
 
@@ -799,11 +839,9 @@ const checkCompletionMilestones = async () => {
           }
         }
 
-        // Level up: every 10 completed dares
-        const currentLevel = profile?.level || 1;
+        // Level up: every 10 completed dares (deduped via notifications history)
         const newLevel = Math.floor(completed / 10) + 1;
-        if (newLevel > currentLevel) {
-          await supabase.from('profiles').update({ level: newLevel }).eq('id', userId);
+        if (newLevel > 1 && !(await existsNotif(userId, 'LEVEL_UP', { level: newLevel, room_id: room.id }))) {
           await createNotification(userId, 'LEVEL_UP', null, null, {
             room_id: room.id,
             level: newLevel,
