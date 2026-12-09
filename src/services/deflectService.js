@@ -32,19 +32,81 @@ const TERMINAL_STATUSES = ['COMPLETED', 'DEFLECTED', 'PENALTY', 'COMPLETED_BY_RE
 const ALLOWS_IN_PROGRESS = ['CANCEL_IN_PROGRESS'];
 
 
+const DEFAULT_DEFLECT_CARDS = [
+  { name: 'Not Today Satan', power_description: 'Block any card, can’t be blocked back.', deflect_action: 'CANCEL_IMMUNE' },
+  { name: 'Big Fat No', power_description: 'Cancel any one card being played.', deflect_action: 'CANCEL_ANY' },
+  { name: 'Yeh Nah', power_description: 'Politely refuse one activity.', deflect_action: 'CANCEL_ANY' },
+  { name: 'Party Pooper', power_description: 'End any ongoing activity.', deflect_action: 'CANCEL_IN_PROGRESS' },
+  { name: 'Break Glass in Case of Lazy', power_description: 'Cancel any card and order takeout.', deflect_action: 'CANCEL_ANY' },
+  { name: 'Switcheroo', power_description: 'Use your partner’s card against them.', deflect_action: 'REVERSE_ROLES' },
+  { name: 'Not Feeling It', power_description: 'You can refuse a card one time.', deflect_action: 'CANCEL_ANY' },
+  { name: 'The Time Out Card', power_description: 'Give yourself +10 extra minutes on a card.', deflect_action: 'TIMEOUT' },
+  { name: 'The Denial Denial Card', power_description: 'Say “no” without guilt. Just once.', deflect_action: 'CANCEL_ANY' },
+  { name: 'The "Don\'t Wanna" Card', power_description: 'Use once to say “not today” to anything.', deflect_action: 'CANCEL_ANY' },
+  { name: "The 'Nice Try' Card", power_description: 'Nullify one card attempt in the moment.', deflect_action: 'CANCEL_SENT_ONLY' },
+  { name: 'The Role Reversal Defense', power_description: 'Force your partner to do the card they played on you.', deflect_action: 'REVERSE_ROLES' },
+  { name: 'The One Free Pass', power_description: 'Keep this in your pocket and use when needed.', deflect_action: 'CANCEL_ANY' },
+];
+
+const ensureDeflectCardsExist = async () => {
+  // Ensure 'Deflect Cards' category exists (excluded from regular card draws)
+  let { data: cat } = await supabase
+    .from('card_categories')
+    .select('id')
+    .eq('name', 'Deflect Cards')
+    .maybeSingle();
+
+  if (!cat) {
+    const { data: createdCat } = await supabase
+      .from('card_categories')
+      .insert([{
+        name: 'Deflect Cards',
+        description: 'Special shield & deflect cards',
+        theme_color: '#6366f1',
+        order_index: 99,
+        is_active: true,
+      }])
+      .select('id')
+      .single();
+    cat = createdCat;
+  }
+  if (!cat?.id) return [];
+
+  const rows = DEFAULT_DEFLECT_CARDS.map((c) => ({
+    category_id: cat.id,
+    name: c.name,
+    power_description: c.power_description,
+    deflect_action: c.deflect_action,
+    is_wildcard: true,
+    is_active: true,
+  }));
+
+  const { data: inserted } = await supabase
+    .from('cards')
+    .insert(rows)
+    .select('id');
+
+  return inserted || [];
+};
+
 // ─────────────────────────────────────────────────────────────
 // Grant Deflect Cards to a User for a Room
 // 30_DAYS gets 5 cards, 7_DAYS gets 1 card
 // ─────────────────────────────────────────────────────────────
 const grantDeflectCards = async (userId, roomId, count = 5, options = {}) => {
-  const { data: allDeflectCards, error: fetchErr } = await supabase
+  let { data: allDeflectCards, error: fetchErr } = await supabase
     .from('cards')
     .select('id')
     .not('deflect_action', 'is', null)
     .eq('is_active', true);
 
   if (fetchErr || !allDeflectCards?.length) {
-    console.error('[DeflectService] No deflect cards found in DB:', fetchErr?.message);
+    console.warn('[DeflectService] No deflect cards found in DB — auto-seeding default deflect cards...');
+    allDeflectCards = await ensureDeflectCardsExist();
+  }
+
+  if (!allDeflectCards?.length) {
+    console.error('[DeflectService] Failed to load or seed deflect cards.');
     return;
   }
 
