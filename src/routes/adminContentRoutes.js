@@ -30,4 +30,9 @@ router.put('/categories/:id', requireCategory(ACTION_CATEGORIES.CONTENT_MANAGEME
 // ── 3. Immutable Version Diffs (Part C6) ────────────────────────
 router.get('/diffs', requireCategory(ACTION_CATEGORIES.READ_OPERATIONS), ctrl.getContentVersionDiffs);
 
+// ── 4. Dedicated Deflect Cards Management (No Create, No Delete) ──
+router.get('/deflect-cards', requireCategory(ACTION_CATEGORIES.READ_OPERATIONS), ctrl.getDeflectCards);
+router.put('/deflect-cards/:id', requireCategory(ACTION_CATEGORIES.CONTENT_MANAGEMENT), ctrl.updateDeflectCard);
+router.patch('/deflect-cards/:id/toggle', requireCategory(ACTION_CATEGORIES.CONTENT_MANAGEMENT), ctrl.toggleDeflectCard);
+
 module.exports = router;

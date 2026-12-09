@@ -216,6 +216,46 @@ const uploadCategoryImage = async (req, res, next) => {
   }
 };
 
+const getDeflectCards = async (req, res, next) => {
+  try {
+    const deflect_cards = await adminContentService.getDeflectCardsAdmin();
+    res.status(200).json({ status: 'success', data: { deflect_cards } });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const updateDeflectCard = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { name, power_description } = req.body;
+    const result = await adminContentService.updateDeflectCardAdmin({
+      cardId: id,
+      name,
+      power_description,
+      admin: req.admin,
+    });
+    res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const toggleDeflectCard = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { isActive } = req.body;
+    const result = await adminContentService.toggleDeflectCardAdmin({
+      cardId: id,
+      isActive,
+      admin: req.admin,
+    });
+    res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getCardsCatalog,
   getCardById,
@@ -228,4 +268,7 @@ module.exports = {
   updateCategory,
   getContentVersionDiffs,
   uploadCategoryImage,
+  getDeflectCards,
+  updateDeflectCard,
+  toggleDeflectCard,
 };

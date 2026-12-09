@@ -21,6 +21,7 @@ const getAllCards = async () => {
       )
     `)
     .eq('is_active', true)
+    .is('deflect_action', null)
     .order('created_at', { ascending: true });
 
   if (error) {
@@ -53,7 +54,9 @@ const getCatalog = async () => {
       )
     `)
     .eq('is_active', true)
+    .neq('name', 'Deflect Cards')
     .eq('cards.is_active', true)
+    .is('cards.deflect_action', null)
     .order('order_index', { ascending: true });
 
   if (error) {

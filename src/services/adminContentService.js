@@ -40,7 +40,8 @@ const getCardsCatalog = async ({
       id, category_id, name, power_description, image_url, attributes, card_type,
       is_active, created_at, updated_at, deflect_action, is_wildcard,
       card_categories!inner ( id, name, theme_color, is_active )
-    `, { count: 'exact' });
+    `, { count: 'exact' })
+    .is('deflect_action', null);
 
   if (categoryId) query = query.eq('category_id', categoryId);
   if (cardType)   query = query.eq('card_type', cardType);
@@ -406,6 +407,16 @@ const toggleCardStatus = async ({ cardId, isActive, admin, reason }) => {
 };
 
 const deleteCard = async ({ cardId, admin }) => {
+  const { data: existing } = await supabase
+    .from('cards')
+    .select('id, deflect_action')
+    .eq('id', cardId)
+    .maybeSingle();
+
+  if (existing?.deflect_action) {
+    throwError('Deflect cards cannot be deleted. Manage them in the Deflect Cards section.', 403);
+  }
+
   try {
     const { error } = await supabase.from('cards').delete().eq('id', cardId);
     if (error) {
@@ -440,10 +451,12 @@ const getCategories = async () => {
     supabase
       .from('card_categories')
       .select('*')
+      .neq('name', 'Deflect Cards')
       .order('order_index', { ascending: true }),
     supabase
       .from('cards')
       .select('category_id')
+      .is('deflect_action', null)
   ]);
 
   if (catRes.error) throwError(catRes.error.message, 400);
@@ -527,6 +540,121 @@ const getContentVersionDiffs = async ({ limit = 50 } = {}) => {
   }));
 };
 
+// ─────────────────────────────────────────────────────────────
+// 8. DEDICATED DEFLECT CARDS MANAGEMENT (No add, No delete — only Edit & Toggle)
+// ─────────────────────────────────────────────────────────────
+const getDeflectCardsAdmin = async () => {
+  const { ensureDeflectCardsExist } = require('./deflectService');
+  let { data, error } = await supabase
+    .from('cards')
+    .select('id, name, power_description, deflect_action, is_active, created_at, updated_at')
+    .not('deflect_action', 'is', null)
+    .order('name', { ascending: true });
+
+  if (error) throwError(error.message, 400);
+  if (!data || data.length === 0) {
+    await ensureDeflectCardsExist();
+    const retry = await supabase
+      .from('cards')
+      .select('id, name, power_description, deflect_action, is_active, created_at, updated_at')
+      .not('deflect_action', 'is', null)
+      .order('name', { ascending: true });
+    data = retry.data || [];
+  }
+
+  return data.map((c) => ({
+    ...c,
+    created_at_ist: formatIST(c.created_at),
+    updated_at_ist: formatIST(c.updated_at),
+  }));
+};
+
+const updateDeflectCardAdmin = async ({ cardId, name, power_description, admin }) => {
+  const cleanName = String(name || '').trim();
+  const cleanDesc = String(power_description || '').trim();
+  if (!cleanName) throwError('Deflect card name is required.', 400);
+  if (!cleanDesc) throwError('Deflect card description is required.', 400);
+
+  const { data: existing, error: findErr } = await supabase
+    .from('cards')
+    .select('id, name, power_description, deflect_action')
+    .eq('id', cardId)
+    .not('deflect_action', 'is', null)
+    .single();
+
+  if (findErr || !existing) throwError('Deflect card not found.', 404);
+
+  const { data: updated, error } = await supabase
+    .from('cards')
+    .update({
+      name: cleanName,
+      power_description: cleanDesc,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', cardId)
+    .select('id, name, power_description, deflect_action, is_active, created_at, updated_at')
+    .single();
+
+  if (error) throwError(error.message, 400);
+
+  if (admin) {
+    try {
+      await logAdminAction({
+        adminId: admin.id,
+        adminName: admin.name,
+        role: admin.role,
+        actionType: 'UPDATE_DEFLECT_CARD',
+        targetEntity: 'cards',
+        targetId: cardId,
+        beforeState: { name: existing.name, power_description: existing.power_description },
+        afterState: { name: updated.name, power_description: updated.power_description },
+        reason: 'Updated deflect card name/description',
+      });
+    } catch {}
+  }
+
+  return {
+    ...updated,
+    updated_at_ist: formatIST(updated.updated_at),
+  };
+};
+
+const toggleDeflectCardAdmin = async ({ cardId, isActive, admin }) => {
+  const { data: existing } = await supabase
+    .from('cards')
+    .select('id, deflect_action')
+    .eq('id', cardId)
+    .not('deflect_action', 'is', null)
+    .single();
+
+  if (!existing) throwError('Deflect card not found.', 404);
+
+  const { data: updated, error } = await supabase
+    .from('cards')
+    .update({ is_active: Boolean(isActive), updated_at: new Date().toISOString() })
+    .eq('id', cardId)
+    .select('id, name, power_description, deflect_action, is_active, created_at, updated_at')
+    .single();
+
+  if (error) throwError(error.message, 400);
+
+  if (admin) {
+    try {
+      await logAdminAction({
+        adminId: admin.id,
+        adminName: admin.name,
+        role: admin.role,
+        actionType: isActive ? 'ACTIVATE_DEFLECT_CARD' : 'DEACTIVATE_DEFLECT_CARD',
+        targetEntity: 'cards',
+        targetId: cardId,
+        reason: isActive ? 'Activated deflect card' : 'Deactivated deflect card',
+      });
+    } catch {}
+  }
+
+  return updated;
+};
+
 module.exports = {
   getCardsCatalog,
   getCardById,
@@ -538,4 +666,7 @@ module.exports = {
   getCategories,
   updateCategory,
   getContentVersionDiffs,
+  getDeflectCardsAdmin,
+  updateDeflectCardAdmin,
+  toggleDeflectCardAdmin,
 };

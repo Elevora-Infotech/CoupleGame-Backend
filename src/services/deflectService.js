@@ -414,4 +414,4 @@ const handleTimeout = async (send) => {
 };
 
 
-module.exports = { grantDeflectCards, getDeflectCards, useDeflectCard };
+module.exports = { grantDeflectCards, getDeflectCards, useDeflectCard, ensureDeflectCardsExist };

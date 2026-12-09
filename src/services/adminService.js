@@ -277,10 +277,12 @@ const getAllCategories = async () => {
     supabase
       .from('card_categories')
       .select('id, name, description, theme_color, icon_url, order_index, is_active, created_at')
+      .neq('name', 'Deflect Cards')
       .order('order_index', { ascending: true }),
     supabase
       .from('cards')
       .select('category_id')
+      .is('deflect_action', null)
   ]);
 
   if (catRes.error) throw catRes.error;
@@ -310,7 +312,11 @@ const getAllCards = async ({ search = '', card_type = '', category_id = '', defl
   if (search)      query = query.ilike('name', `%${search}%`);
   if (card_type)   query = query.eq('card_type', card_type);
   if (category_id) query = query.eq('category_id', category_id);
-  if (deflect_only === 'true' || deflect_only === true) query = query.not('deflect_action', 'is', null);
+  if (deflect_only === 'true' || deflect_only === true) {
+    query = query.not('deflect_action', 'is', null);
+  } else {
+    query = query.is('deflect_action', null);
+  }
   if (is_active === 'true')  query = query.eq('is_active', true);
   if (is_active === 'false') query = query.eq('is_active', false);
 
