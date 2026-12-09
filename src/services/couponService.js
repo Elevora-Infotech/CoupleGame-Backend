@@ -14,19 +14,19 @@ const normalizeCode = (code) => String(code || '').trim().toUpperCase();
 
 const isValidDiscountPercent = (pct) => {
   const num = Number(pct);
-  return Number.isInteger(num) && num >= 10 && num <= 90 && num % 10 === 0;
+  return Number.isInteger(num) && num >= 10 && num <= 100 && num % 10 === 0;
 };
 
 const computeDiscountedPricing = (discountPercent, basePrice = BASE_JOURNEY_PRICE) => {
   const original = Number(basePrice) || BASE_JOURNEY_PRICE;
   const pct = Number(discountPercent);
-  const discounted = Math.max(1, Math.round(original * (1 - pct / 100)));
+  const discounted = pct >= 100 ? 0 : Math.max(1, Math.round(original * (1 - pct / 100)));
   return {
     original_price: original,
     discount_percent: pct,
     discounted_price: discounted,
     savings: original - discounted,
-    product_id: `soulshuffle_journey_d${pct}`,
+    product_id: pct >= 100 ? 'FREE_100_COUPON' : `soulshuffle_journey_d${pct}`,
   };
 };
 
@@ -51,7 +51,7 @@ const createCoupon = async ({ code, discount_percent, max_uses = null, expires_a
 
   const pct = Number(discount_percent);
   if (!isValidDiscountPercent(pct)) {
-    throwError('Discount must be a multiple of 10% between 10% and 90% (10, 20, ..., 90).', 400);
+    throwError('Discount must be a multiple of 10% between 10% and 100% (10, 20, ..., 100).', 400);
   }
 
   let parsedMaxUses = null;

@@ -1,5 +1,6 @@
 'use strict';
 const purchaseService = require('../services/purchaseService');
+const couponService = require('../services/couponService');
 
 const verifyPurchase = async (req, res, next) => {
   try {
@@ -24,7 +25,7 @@ const mockBypassPurchase = async (req, res, next) => {
 
 const activateMembership = async (req, res, next) => {
   try {
-    const { planId, productId, paymentSource, transactionId } = req.body;
+    const { planId, productId, paymentSource, transactionId, couponCode } = req.body;
     const result = await purchaseService.activateMembershipPurchase({
       userId: req.user.id,
       planId: planId || 'monthly',
@@ -32,6 +33,9 @@ const activateMembership = async (req, res, next) => {
       paymentSource: paymentSource || 'google_play',
       transactionId,
     });
+    if (couponCode) {
+      await couponService.incrementCouponUsage(couponCode).catch(() => {});
+    }
     res.status(200).json({ status: 'success', data: result });
   } catch (error) { next(error); }
 };
