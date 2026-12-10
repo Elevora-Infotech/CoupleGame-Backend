@@ -1,5 +1,5 @@
 const { supabase } = require('../db/supabase');
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const { clearCardsCache } = require('./cardService');
 
 /**

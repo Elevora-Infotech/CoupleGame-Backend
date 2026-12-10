@@ -1,7 +1,7 @@
 'use strict';
 
 const { supabase } = require('../db/supabase');
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { env } = require('../config/env');
 const { getAllowedCategories } = require('../constants/adminPermissions');
