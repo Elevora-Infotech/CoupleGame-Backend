@@ -1,5 +1,6 @@
 const { supabase } = require('../db/supabase');
 const bcrypt = require('bcryptjs');
+const { clearCardsCache } = require('./cardService');
 
 /**
  * Get overall system stats for the dashboard
@@ -241,6 +242,7 @@ const createCard = async (data) => {
     .single();
 
   if (error) throw error;
+  clearCardsCache();
   return card;
 };
 
@@ -254,6 +256,7 @@ const updateCard = async (id, data) => {
     .single();
 
   if (error) throw error;
+  clearCardsCache();
   return card;
 };
 
@@ -266,6 +269,7 @@ const softDeleteCard = async (id) => {
     .single();
 
   if (error) throw error;
+  clearCardsCache();
   return data;
 };
 
@@ -343,6 +347,7 @@ const toggleCardActive = async (id, is_active) => {
     .select()
     .single();
   if (error) throw error;
+  clearCardsCache();
   return data;
 };
 

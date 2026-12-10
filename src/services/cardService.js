@@ -1,6 +1,43 @@
 const { supabase } = require('../db/supabase');
 
-const getAllCards = async () => {
+// ── In-memory cache for master card lists ──────────────────────────────────
+// These lists change rarely (admin edits) but are requested by every client
+// on every deck load (~417KB payload). Caching for 60s with single-flight
+// coalescing prevents a concurrent burst from hammering the DB with N
+// identical queries. Admin mutations call clearCardsCache() for instant
+// reflection; the TTL is the safety net (max staleness 60s).
+const CARDS_CACHE_TTL_MS = 60 * 1000;
+const cardsCache = { data: null, expiresAt: 0, promise: null };
+const catalogCache = { data: null, expiresAt: 0, promise: null };
+const categoriesCache = { data: null, expiresAt: 0, promise: null };
+
+function getCached(cache, loader) {
+  const now = Date.now();
+  if (cache.data && cache.expiresAt > now) return Promise.resolve(cache.data);
+  if (cache.promise) return cache.promise;
+  cache.promise = (async () => {
+    try {
+      const data = await loader();
+      cache.data = data;
+      cache.expiresAt = Date.now() + CARDS_CACHE_TTL_MS;
+      return data;
+    } finally {
+      cache.promise = null;
+    }
+  })();
+  return cache.promise;
+}
+
+const clearCardsCache = () => {
+  cardsCache.data = null;
+  cardsCache.expiresAt = 0;
+  catalogCache.data = null;
+  catalogCache.expiresAt = 0;
+  categoriesCache.data = null;
+  categoriesCache.expiresAt = 0;
+};
+
+const fetchAllCardsFromDb = async () => {
   const { data, error } = await supabase
     .from('cards')
     .select(`
@@ -32,7 +69,9 @@ const getAllCards = async () => {
   return data;
 };
 
-const getCatalog = async () => {
+const getAllCards = async () => getCached(cardsCache, fetchAllCardsFromDb);
+
+const fetchCatalogFromDb = async () => {
   // Fetch active categories and their nested active cards using Supabase relationships
   const { data, error } = await supabase
     .from('card_categories')
@@ -66,7 +105,9 @@ const getCatalog = async () => {
   return data;
 };
 
-const getCategories = async () => {
+const getCatalog = async () => getCached(catalogCache, fetchCatalogFromDb);
+
+const fetchCategoriesFromDb = async () => {
   const { data, error } = await supabase
     .from('card_categories')
     .select('id, name, description, theme_color, icon_url, order_index')
@@ -82,8 +123,11 @@ const getCategories = async () => {
   return data;
 };
 
+const getCategories = async () => getCached(categoriesCache, fetchCategoriesFromDb);
+
 module.exports = {
   getCatalog,
   getAllCards,
   getCategories,
+  clearCardsCache,
 };

@@ -13,6 +13,7 @@
 
 const { supabase } = require('../db/supabase');
 const { formatIST, logAdminAction } = require('./adminAuditService');
+const { clearCardsCache } = require('./cardService');
 
 const throwError = (message, status = 500) => {
   const err = new Error(message);
@@ -198,6 +199,7 @@ const createCard = async ({
     } catch (e) {}
   }
 
+  clearCardsCache();
   return data;
 };
 
@@ -403,6 +405,7 @@ const toggleCardStatus = async ({ cardId, isActive, admin, reason }) => {
     } catch (e) {}
   }
 
+  clearCardsCache();
   return updated;
 };
 
@@ -440,6 +443,7 @@ const deleteCard = async ({ cardId, admin }) => {
     } catch (e) {}
   }
 
+  clearCardsCache();
   return { success: true };
 };
 
