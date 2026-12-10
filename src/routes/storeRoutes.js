@@ -15,6 +15,7 @@
 const express = require('express');
 const router = express.Router();
 const bundleController = require('../controllers/bundleController');
+const purchaseController = require('../controllers/purchaseController');
 const { authenticate } = require('../middlewares/authMiddleware');
 
 // Require JWT on all store routes (only logged-in users can browse store)
@@ -33,5 +34,12 @@ router.get('/bundles', bundleController.getStoreBundles);
  * @access  Private (Authenticated User)
  */
 router.get('/bundles/:id', bundleController.getStoreBundleById);
+
+/**
+ * @route   POST /api/v1/store/packs/fulfill
+ * @desc    Grant the exact 3 cards the Card Store app picked for a purchased pack
+ * @access  Private (Authenticated User, must be in the room)
+ */
+router.post('/packs/fulfill', purchaseController.fulfillPack);
 
 module.exports = router;

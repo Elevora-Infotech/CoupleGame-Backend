@@ -542,6 +542,79 @@ const checkUserVipStatus = async (userId) => {
   return { is_vip: false };
 };
 
+/**
+ * Card Store pack fulfilment (published app path).
+ * Grants the EXACT cards the app picked (card_ids) as plain deck rows with
+ * bundle_id = null, so the app (which also caches the pack locally under its
+ * pack id) never shows the pack twice. Idempotent per card: retries of the
+ * same purchase do not grant duplicates.
+ */
+const fulfillPack = async (userId, payload = {}) => {
+  const { pack_id, room_id, card_ids, order_id } = payload || {};
+  if (!pack_id || !room_id || !Array.isArray(card_ids) || card_ids.length === 0) {
+    throwError('pack_id, room_id and card_ids are required.', 400);
+  }
+  if (card_ids.length > 10) throwError('Too many cards in pack.', 400);
+
+  const { data: room, error: roomErr } = await supabase
+    .from('rooms')
+    .select('id, host_id, partner_id, status, expiry_type')
+    .eq('id', room_id)
+    .maybeSingle();
+  if (roomErr || !room) throwError('Room not found.', 404);
+  if (room.host_id !== userId && room.partner_id !== userId) {
+    throwError('You are not a member of this room.', 403);
+  }
+  if (room.status !== 'ACTIVE' || !room.partner_id) {
+    throwError('You must be inside an active couple room with your partner.', 403);
+  }
+  if (room.expiry_type !== '30_DAYS') {
+    throwError('Card packs are exclusive to 30-Day Journeys.', 403);
+  }
+
+  const uniqueIds = [...new Set(card_ids.map(String))];
+  const { data: validCards, error: cardsErr } = await supabase
+    .from('cards')
+    .select('id')
+    .in('id', uniqueIds)
+    .eq('is_active', true);
+  if (cardsErr) throwError(cardsErr.message, 500);
+
+  const validSet = new Set((validCards || []).map((c) => c.id));
+  const toGrant = uniqueIds.filter((id) => validSet.has(id));
+  if (!toGrant.length) throwError('No valid cards to grant.', 400);
+
+  const { data: existing } = await supabase
+    .from('user_card_deck')
+    .select('card_id')
+    .eq('user_id', userId)
+    .eq('room_id', room_id)
+    .in('card_id', toGrant);
+  const existingSet = new Set((existing || []).map((r) => r.card_id));
+  const missing = toGrant.filter((id) => !existingSet.has(id));
+
+  let granted = 0;
+  if (missing.length) {
+    const rows = missing.map((cardId) => ({
+      user_id: userId,
+      card_id: cardId,
+      room_id: room_id,
+      bundle_id: null,
+      purchase_id: null,
+    }));
+    const { error: insErr } = await supabase.from('user_card_deck').insert(rows);
+    if (insErr) throwError(insErr.message, 500);
+    granted = missing.length;
+  }
+
+  console.log(
+    '[Store] Pack fulfilled user=' + userId + ' pack=' + pack_id +
+    ' order=' + (order_id || '-') + ' granted=' + granted +
+    ' already=' + (toGrant.length - granted)
+  );
+  return { granted, alreadyPresent: toGrant.length - granted, pack_id, order_id: order_id || null };
+};
+
 module.exports = {
   selectCardsForUser,
   processWebhookPurchase,
@@ -549,4 +622,5 @@ module.exports = {
   mockBypassPurchase,
   activateMembershipPurchase,
   checkUserVipStatus,
+  fulfillPack,
 };
