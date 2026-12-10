@@ -2,11 +2,8 @@ const cardService = require('../services/cardService');
 
 const getAllCards = async (req, res, next) => {
   try {
-    const cards = await cardService.getAllCards();
-    res.status(200).json({
-      status: 'success',
-      data: { cards }
-    });
+    const json = await cardService.getAllCardsJson();
+    res.status(200).type('application/json').send(json);
   } catch (error) {
     next(error);
   }
@@ -18,12 +15,8 @@ const getAllCards = async (req, res, next) => {
  */
 const getCatalog = async (req, res, next) => {
   try {
-    const catalog = await cardService.getCatalog();
-    
-    res.status(200).json({
-      status: 'success',
-      data: { catalog }
-    });
+    const json = await cardService.getCatalogJson();
+    res.status(200).type('application/json').send(json);
   } catch (error) {
     next(error);
   }
@@ -31,11 +24,8 @@ const getCatalog = async (req, res, next) => {
 
 const getCategories = async (req, res, next) => {
   try {
-    const categories = await cardService.getCategories();
-    res.status(200).json({
-      status: 'success',
-      data: { categories }
-    });
+    const json = await cardService.getCategoriesJson();
+    res.status(200).type('application/json').send(json);
   } catch (error) {
     next(error);
   }

@@ -11,16 +11,20 @@ const cardsCache = { data: null, expiresAt: 0, promise: null };
 const catalogCache = { data: null, expiresAt: 0, promise: null };
 const categoriesCache = { data: null, expiresAt: 0, promise: null };
 
-function getCached(cache, loader) {
+function getCachedEntry(cache, loader, buildJson) {
   const now = Date.now();
-  if (cache.data && cache.expiresAt > now) return Promise.resolve(cache.data);
+  if (cache.data && cache.expiresAt > now) {
+    if (buildJson && !cache.json) cache.json = buildJson(cache.data);
+    return Promise.resolve(cache);
+  }
   if (cache.promise) return cache.promise;
   cache.promise = (async () => {
     try {
       const data = await loader();
       cache.data = data;
+      cache.json = buildJson ? buildJson(data) : null;
       cache.expiresAt = Date.now() + CARDS_CACHE_TTL_MS;
-      return data;
+      return cache;
     } finally {
       cache.promise = null;
     }
@@ -28,13 +32,14 @@ function getCached(cache, loader) {
   return cache.promise;
 }
 
+const getCached = async (cache, loader) => (await getCachedEntry(cache, loader, null)).data;
+
 const clearCardsCache = () => {
-  cardsCache.data = null;
-  cardsCache.expiresAt = 0;
-  catalogCache.data = null;
-  catalogCache.expiresAt = 0;
-  categoriesCache.data = null;
-  categoriesCache.expiresAt = 0;
+  for (const cache of [cardsCache, catalogCache, categoriesCache]) {
+    cache.data = null;
+    cache.json = null;
+    cache.expiresAt = 0;
+  }
 };
 
 const fetchAllCardsFromDb = async () => {
@@ -70,6 +75,9 @@ const fetchAllCardsFromDb = async () => {
 };
 
 const getAllCards = async () => getCached(cardsCache, fetchAllCardsFromDb);
+
+const getAllCardsJson = async () =>
+  (await getCachedEntry(cardsCache, fetchAllCardsFromDb, (d) => JSON.stringify({ status: 'success', data: { cards: d } }))).json;
 
 const fetchCatalogFromDb = async () => {
   // Fetch active categories and their nested active cards using Supabase relationships
@@ -107,6 +115,9 @@ const fetchCatalogFromDb = async () => {
 
 const getCatalog = async () => getCached(catalogCache, fetchCatalogFromDb);
 
+const getCatalogJson = async () =>
+  (await getCachedEntry(catalogCache, fetchCatalogFromDb, (d) => JSON.stringify({ status: 'success', data: { catalog: d } }))).json;
+
 const fetchCategoriesFromDb = async () => {
   const { data, error } = await supabase
     .from('card_categories')
@@ -125,9 +136,15 @@ const fetchCategoriesFromDb = async () => {
 
 const getCategories = async () => getCached(categoriesCache, fetchCategoriesFromDb);
 
+const getCategoriesJson = async () =>
+  (await getCachedEntry(categoriesCache, fetchCategoriesFromDb, (d) => JSON.stringify({ status: 'success', data: { categories: d } }))).json;
+
 module.exports = {
   getCatalog,
   getAllCards,
   getCategories,
+  getAllCardsJson,
+  getCatalogJson,
+  getCategoriesJson,
   clearCardsCache,
 };
