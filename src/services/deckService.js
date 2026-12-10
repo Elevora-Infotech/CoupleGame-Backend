@@ -525,8 +525,7 @@ const markCardComplete = async (receiverId, sendId) => {
   const { data, error } = await supabase
     .from('room_card_sends')
     .update({
-        status:                  'COMPLETED',
-        confirmed_at: new Date().toISOString(),
+        status:                  'COMPLETED_BY_RECEIVER',
       completed_by_receiver_at: new Date().toISOString(),
     })
     .eq('id', sendId)
