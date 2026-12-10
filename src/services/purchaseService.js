@@ -613,13 +613,26 @@ const fulfillPack = async (userId, payload = {}) => {
   const existingSet = new Set((existing || []).map((r) => r.card_id));
   const missing = toGrant.filter((id) => !existingSet.has(id));
 
+  // Tag granted rows with the pack's backend bundle UUID so the deck API can
+  // present them under the pack (slug + pack category) instead of scattering
+  // them into their master categories.
+  let packBundleUuid = null;
+  if (payload.pack_name) {
+    const { data: bundleRow } = await supabase
+      .from('bundles')
+      .select('id')
+      .eq('name', payload.pack_name)
+      .maybeSingle();
+    packBundleUuid = bundleRow?.id || null;
+  }
+
   let granted = 0;
   if (missing.length) {
     const rows = missing.map((cardId) => ({
       user_id: userId,
       card_id: cardId,
       room_id: room_id,
-      bundle_id: null,
+      bundle_id: packBundleUuid,
       purchase_id: null,
     }));
     const { error: insErr } = await supabase.from('user_card_deck').insert(rows);

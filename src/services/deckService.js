@@ -107,6 +107,26 @@ const getAvailableCards = async (userId, roomId) => {
       d.bundle_name = b.name;
       d.bundle_image = b.cover_image_url;
     }
+    // Card Store packs: present pack cards under the pack itself (slug id +
+    // pack name as category) so the app shows ONE pill for the pack and the
+    // cards are not scattered into their master categories.
+    const PACK_SLUG_BY_BUNDLE_NAME = {
+      'Shuffle Pack': 'shuffle_pack',
+      'Play Pack': 'play_pack',
+      'Soul Pack': 'soul_pack',
+      'Play & Silly': 'play_silly',
+      'Flirty & Romantic': 'flirty_romantic',
+      'Dates & Adventures': 'dates_adventures',
+      'Care & Acts of Love': 'care_love',
+      'Talk & Listen': 'talk_listen',
+      'Know Me': 'know_me',
+      'Repair & Reset': 'repair_reset',
+      'Future & Growth': 'future_growth',
+    };
+    if (d.bundle_name && PACK_SLUG_BY_BUNDLE_NAME[d.bundle_name]) {
+      d.bundle_id = PACK_SLUG_BY_BUNDLE_NAME[d.bundle_name];
+      d.category_name = d.bundle_name;
+    }
   });
 
   return modifiedData;
