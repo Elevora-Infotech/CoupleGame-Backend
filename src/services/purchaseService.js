@@ -251,6 +251,26 @@ const mockBypassPurchase = async (userId, bundleId, planId) => {
 
   if (planErr || !plan) throwError('Invalid plan ID.', 400);
 
+  // Card Store double-grant guard: the published app first calls
+  // /store/packs/fulfill (grants the exact picked cards, bundle_id=null) and
+  // only falls back to this legacy path when that response was lost. If a
+  // pack was already fulfilled moments ago, granting again here would
+  // double-deliver cards and show a duplicate bundle in the app.
+  const fulfillSince = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const { count: recentFulfillGrants } = await supabase
+    .from('user_card_deck')
+    .select('*', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('room_id', activeRoomId)
+    .is('bundle_id', null)
+    .is('purchase_id', null)
+    .is('master_deck_id', null)
+    .gte('acquired_at', fulfillSince);
+  if ((recentFulfillGrants || 0) > 0) {
+    console.log('[Store] mock-bypass suppressed (pack already fulfilled) user=' + userId + ' recent=' + recentFulfillGrants);
+    return { suppressed: true, granted: 0, cards_received: 0 };
+  }
+
   const { data: storeProd } = await supabase
     .from('store_products')
     .select('store_product_id')
