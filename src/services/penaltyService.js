@@ -129,57 +129,95 @@ const resolveLiftedBans = async (userId) => {
 // Removes 1 random unused card from the receiver's deck.
 // ─────────────────────────────────────────────────────────────
 const applyNonAcceptancePenalty = async (sendRecord) => {
-  const { id: sendId, room_id: roomId, receiver_id: receiverId } = sendRecord;
+  const { id: sendId, room_id: roomId, sender_id: senderId, receiver_id: receiverId } = sendRecord;
 
   // 1. Find a random unused, non-expired card in receiver's deck FOR THIS SPECIFIC ROOM
   const { data: deckCards } = await supabase
     .from('user_card_deck')
-    .select('id, card_id, cards(name)')
+    .select('id, card_id, cards(name, image_url, card_categories(name), deflect_action)')
     .eq('user_id', receiverId)
     .eq('room_id', roomId)
     .eq('is_used', false)
     .eq('expired', false);
 
-  if (!deckCards || deckCards.length === 0) {
-    // No cards to remove — log it but don't crash
-    console.warn('[PenaltyService] P1: No unused cards to remove for receiver:', receiverId);
-    await logPenalty({
-      roomId, sendId, penalizedUser: receiverId,
-      penaltyType: 'NON_ACCEPTANCE',
-      message: 'A moment slipped away. No card to remove (deck is empty).',
-    });
-    return { penalty_type: 'NON_ACCEPTANCE', card_removed: null };
+  let transferredCard = null;
+  let removedCard = null;
+
+  if (deckCards && deckCards.length > 0) {
+    removedCard = pickRandom(deckCards);
+
+    if (senderId) {
+      // Transfer ownership from receiver -> sender as Penalty Gift (also removes it from receiver)
+      const { data: transferred } = await supabase
+        .from('user_card_deck')
+        .update({
+          user_id:    senderId,
+          room_id:    roomId,
+          is_used:    false,
+          expired:    false,
+          is_visible: true,
+        })
+        .eq('id', removedCard.id)
+        .select('id, card_id, cards(name, image_url, card_categories(name), deflect_action)')
+        .single();
+      transferredCard = transferred || removedCard;
+    } else {
+      await supabase
+        .from('user_card_deck')
+        .update({ expired: true, is_visible: false })
+        .eq('id', removedCard.id)
+        .eq('user_id', receiverId);
+    }
+  } else if (senderId) {
+    // Receiver's deck is empty — award a fresh card from master pool to sender
+    transferredCard = await awardFromMasterPool(senderId, roomId);
   }
 
-  const cardToRemove = pickRandom(deckCards);
-
-  // 2. Mark it as expired (soft-remove — don't hard delete for audit)
-  await supabase
-    .from('user_card_deck')
-    .update({ expired: true, is_visible: false })
-    .eq('id', cardToRemove.id)
-    .eq('user_id', receiverId);
-
-  // 3. Log the penalty (both players can see this)
+  // 2. Log the penalty (both players can see this)
   await logPenalty({
-    roomId, sendId, penalizedUser: receiverId,
+    roomId,
+    sendId,
+    penalizedUser: receiverId,
     penaltyType: 'NON_ACCEPTANCE',
-    message: 'A moment slipped away. One card was removed.',
-    cardRemovedId: cardToRemove.id,
+    message: transferredCard
+      ? 'A moment slipped away. A penalty gift card was sent to your partner.'
+      : 'A moment slipped away. No card to remove (deck is empty).',
+    cardRemovedId: removedCard?.id || null,
+    cardTransferredId: transferredCard?.id || null,
   });
 
-  console.log(`[PenaltyService] P1 applied: removed card "${cardToRemove.cards?.name}" from receiver ${receiverId}`);
+  const giftCardName = transferredCard?.cards?.name || removedCard?.cards?.name || 'card';
+  console.log(`[PenaltyService] P1 applied: non-acceptance by ${receiverId}, gifted "${giftCardName}" to ${senderId}`);
 
   // ── Notify receiver of the penalty ────────────────────────────────
   await createNotification(
     receiverId,
     'PENALTY_RECEIVED',
     '⚠️ Penalty: Card Removed',
-    `You ignored a card for too long. One card ("${cardToRemove.cards?.name || 'unknown'}") was removed from your deck.`,
+    `You ignored a card for 48 hours. "${giftCardName}" was removed from your deck as a Penalty Gift to your partner.`,
     { send_id: sendId, room_id: roomId }
   );
 
-  return { penalty_type: 'NON_ACCEPTANCE', card_removed: cardToRemove };
+  // ── Notify sender of the Penalty Gift received ────────────────────
+  if (senderId && transferredCard) {
+    await createNotification(
+      senderId,
+      'PENALTY_CARD_STOLEN',
+      '🎁 Penalty Gift Received!',
+      `Your partner didn't respond in 48 hours. "${giftCardName}" has been added to your Penalty Gift category!`,
+      {
+        send_id: sendId,
+        room_id: roomId,
+        id: transferredCard.id,
+        name: giftCardName,
+        image_url: transferredCard.cards?.image_url,
+        category: 'Penalty Gift',
+        deflect_action: transferredCard.cards?.deflect_action,
+      }
+    );
+  }
+
+  return { penalty_type: 'NON_ACCEPTANCE', card_removed: removedCard, card_transferred: transferredCard };
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -356,10 +394,11 @@ const rejectCard = async (receiverId, sendId) => {
     const { data: transferred } = await supabase
       .from('user_card_deck')
       .update({
-        user_id:  senderId,       // new owner = sender
-        room_id:  roomId,
-        is_used:  false,
-        expired:  false,
+        user_id:    senderId,       // new owner = sender
+        room_id:    roomId,
+        is_used:    false,
+        expired:    false,
+        is_visible: true,
       })
       .eq('id', assetCard.id)
       .select('id, card_id, cards(name, image_url, card_categories(name), deflect_action)')
@@ -430,7 +469,7 @@ const resolvePendingPenalties = async (userId, roomId = null) => {
   let p1Query = supabase
     .from('room_card_sends')
     .select('id, room_id, sender_id, receiver_id, penalty_triggered_at, status')
-    .eq('receiver_id', userId)
+    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
     .eq('status', 'PENALTY')
     .is('penalty_triggered_at', null); // not yet processed by penalty engine
   if (roomId) p1Query = p1Query.eq('room_id', roomId);
@@ -438,13 +477,18 @@ const resolvePendingPenalties = async (userId, roomId = null) => {
 
   if (newPenalties?.length) {
     for (const send of newPenalties) {
-      // Mark as processed immediately to prevent double-penalty
-      await supabase
+      // Atomic claim to prevent double-penalty across concurrent sender/receiver requests
+      const { data: claimed } = await supabase
         .from('room_card_sends')
         .update({ penalty_triggered_at: now })
-        .eq('id', send.id);
+        .eq('id', send.id)
+        .is('penalty_triggered_at', null)
+        .select('id')
+        .maybeSingle();
 
-      await applyNonAcceptancePenalty(send);
+      if (claimed) {
+        await applyNonAcceptancePenalty(send);
+      }
     }
   }
 

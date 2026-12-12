@@ -82,8 +82,16 @@ const getAvailableCards = async (userId, roomId) => {
   const transferredCardIds = new Set(penaltyGifts?.map(p => p.card_transferred_id) || []);
 
   const modifiedData = data.map(card => {
-    if (transferredCardIds.has(card.deck_card_id)) {
-      return { ...card, category_name: 'Penalty Rewards' };
+    const deckId = card.deck_card_id || card.id;
+    if (transferredCardIds.has(deckId)) {
+      return {
+        ...card,
+        _origCategoryName: card.category_name,
+        category_name: 'Penalty Gift',
+        bundle_id: null,
+        bundle_name: null,
+        _isPenaltyGift: true,
+      };
     }
     return card;
   });
@@ -96,6 +104,16 @@ const getAvailableCards = async (userId, roomId) => {
   const bundleMap = new Map((bundlesRes?.data || []).map(b => [b.id, b]));
 
   modifiedData.forEach(d => {
+    if (d._isPenaltyGift) {
+      const origName = d._origCategoryName;
+      delete d._isPenaltyGift;
+      delete d._origCategoryName;
+      if (cats && !d.category_image) {
+        const origCat = cats.find(c => c.name === origName && c.icon_url) || cats.find(c => c.icon_url && c.name !== 'Deflect Cards');
+        if (origCat) d.category_image = origCat.icon_url;
+      }
+      return;
+    }
     if (cats) {
       const match = cats.find(c => c.name === d.category_name);
       if (match && match.icon_url) {
@@ -238,10 +256,11 @@ const resolveOverdueStatuses = async (userId, roomId = null) => {
   await q1;
 
   // SENT/WAITING → PENALTY (penalty_deadline passed)
+  // Note: leave penalty_triggered_at NULL so resolvePendingPenalties atomically processes & applies the Penalty Gift
   let q2 = supabase
     .from('room_card_sends')
-    .update({ status: 'PENALTY', penalty_triggered_at: now })
-    .eq('sender_id', userId)
+    .update({ status: 'PENALTY' })
+    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
     .in('status', ['SENT', 'WAITING'])
     .lt('penalty_deadline', now);
   if (roomId) q2 = q2.eq('room_id', roomId);
