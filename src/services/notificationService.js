@@ -392,11 +392,26 @@ const deliverRemotePush = async (userId, title, body, data = {}) => {
 // v3.0 Engine Helpers: Timezone, Quiet Hours, Rotation, Caps, Bundling
 // ─────────────────────────────────────────────────────────────
 const recentNotifCache = new Map();
-const DEDUP_WINDOW_MS = 2000;
+const DEDUP_WINDOW_MS = 30000; // 30s event dedup (independent of rotated body text)
 const recentPhraseIndexCache = new Map(); // `${userId}:${type}` -> lastIndex
 const userBundleBuffers = new Map();      // userId -> { timer, events: [] }
 const lastUserNonCriticalSentAt = new Map(); // userId -> timestamp (ms)
 const quietQueuedUsers = new Set();       // fast check before scanning DB
+
+const getNotifDedupSignature = (type, data = {}, title = '') => {
+  const entity =
+    data?.send_id ||
+    data?.entity_id ||
+    data?.milestone ||
+    data?.date ||
+    (data?.inactivity_day != null ? `inact_${data.inactivity_day}` : '') ||
+    (data?.streak != null ? `streak_${data.streak}` : '') ||
+    data?.room_id ||
+    title ||
+    '';
+  const step = data?.step_pct != null ? `:${data.step_pct}` : '';
+  return `${type}:${entity}${step}`;
+};
 
 const getLocalTimeParts = (timeZone = 'Asia/Kolkata', date = new Date()) => {
   try {
@@ -467,7 +482,10 @@ const pickRotatingPhrase = (userId, type, phrases = [], fallback = '') => {
 
 const deliverNotificationImmediate = async (userId, type, title, body, data = {}, options = {}) => {
   try {
-    const dedupKey = `${userId}:${type}:${title}:${body}`;
+    const dedupSig = options?.exactBody
+      ? `${type}:${title}:${body}`
+      : getNotifDedupSignature(type, data, title);
+    const dedupKey = `${userId}:${dedupSig}`;
     const lastSentAt = recentNotifCache.get(dedupKey);
     if (!options?.skipDedup && lastSentAt && Date.now() - lastSentAt < DEDUP_WINDOW_MS) {
       return null;
@@ -595,6 +613,14 @@ const queueForQuietHours = async (userId, type, title, body, data = {}) => {
     }
 
     const queue = Array.isArray(prefs.notif_quiet_queue) ? prefs.notif_quiet_queue.slice(-19) : [];
+    const newSig = getNotifDedupSignature(type, data, title);
+    const alreadyQueued = queue.some(
+      (item) => getNotifDedupSignature(item.type, item.data || {}, item.title || '') === newSig
+    );
+    if (alreadyQueued) {
+      return null;
+    }
+
     queue.push({ type, title, body, data, queued_at: new Date().toISOString() });
 
     await supabase
@@ -638,9 +664,50 @@ const flushQuietHourQueues = async () => {
       await supabase.from('profiles').update({ preferences: updatedPrefs }).eq('id', p.id);
       quietQueuedUsers.delete(p.id);
 
+      // Deduplicate queued items by event signature (keep earliest/one per event)
+      const dedupedQueue = [];
+      const seenSigs = new Set();
       for (const item of queue) {
-        await deliverNotificationImmediate(p.id, item.type, item.title, item.body, item.data || {}, { skipDedup: true });
-        flushedCount += 1;
+        const sig = getNotifDedupSignature(item.type, item.data || {}, item.title || '');
+        if (seenSigs.has(sig)) continue;
+        seenSigs.add(sig);
+        dedupedQueue.push(item);
+      }
+
+      // Respect daily unsolicited cap on 8 AM flush
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const { dateStr: todayLocal } = getLocalTimeParts(tz);
+      const { data: recentRows } = await supabase
+        .from('notifications')
+        .select('type, created_at')
+        .eq('user_id', p.id)
+        .gte('created_at', since24h);
+
+      let unsolicitedToday = 0;
+      (recentRows || []).forEach((r) => {
+        if (getLocalTimeParts(tz, new Date(r.created_at)).dateStr !== todayLocal) return;
+        if (NOTIFICATION_CATALOG[r.type]?.class === NOTIFICATION_CLASSES.UNSOLICITED) {
+          unsolicitedToday += 1;
+        }
+      });
+      const cap = Number(rules.unsolicited_daily_cap ?? 3);
+
+      for (const item of dedupedQueue) {
+        const isUnsolicited = NOTIFICATION_CATALOG[item.type]?.class === NOTIFICATION_CLASSES.UNSOLICITED;
+        if (isUnsolicited && unsolicitedToday >= cap) {
+          continue;
+        }
+        const delivered = await deliverNotificationImmediate(
+          p.id,
+          item.type,
+          item.title,
+          item.body,
+          item.data || {}
+        );
+        if (delivered) {
+          flushedCount += 1;
+          if (isUnsolicited) unsolicitedToday += 1;
+        }
       }
     }
     return flushedCount;
@@ -698,40 +765,44 @@ const createNotification = async (userId, type, title, body, data = {}, options 
       return deliverNotificationImmediate(userId, type, resolvedTitle, resolvedBody, data, options);
     }
 
-    // Fetch user timezone + check quiet hours & daily caps
+    // Fetch user timezone, preferences & quiet queue
     let userTz = rules.default_timezone || 'Asia/Kolkata';
+    let userPrefs = {};
     try {
       const { data: prof } = await supabase
         .from('profiles')
         .select('preferences')
         .eq('id', userId)
         .maybeSingle();
-      const prefs = typeof prof?.preferences === 'string'
+      userPrefs = typeof prof?.preferences === 'string'
         ? (() => { try { return JSON.parse(prof.preferences); } catch { return {}; } })()
         : (prof?.preferences || {});
-      if (prefs?.timezone) userTz = prefs.timezone;
-      if (prefs?.notifications === false && !options?.bypassUserPref) {
+      if (userPrefs?.timezone) userTz = userPrefs.timezone;
+      if (userPrefs?.notifications === false && !options?.bypassUserPref) {
         return null;
       }
     } catch {}
 
-    // 3. Quiet Hours (11 PM - 8 AM local time) -> Queue for 8:00 AM delivery
-    if (!options?.skipQuietHours && isInQuietHours(rules, userTz)) {
-      return queueForQuietHours(userId, type, resolvedTitle, resolvedBody, data);
-    }
+    const quietQueue = Array.isArray(userPrefs?.notif_quiet_queue) ? userPrefs.notif_quiet_queue : [];
+    const { dateStr: todayLocal } = getLocalTimeParts(userTz);
 
-    // 4. Class-Based Volume Caps & Cooldown
+    // 3. Class-Based Volume Caps & Cooldown (checked BEFORE Quiet Hours so overnight queue cannot bypass caps!)
     if (notifClass === NOTIFICATION_CLASSES.UNSOLICITED) {
-      // 30-min cooldown between unsolicited pings to same user
+      // 30-min cooldown between unsolicited pings to same user (including queued overnight pings)
       const cooldownMs = (rules.user_cooldown_minutes ?? 30) * 60 * 1000;
-      const lastSent = lastUserNonCriticalSentAt.get(userId);
-      if (cooldownMs > 0 && lastSent && Date.now() - lastSent < cooldownMs && !catalogDef.isAnchor) {
+      const lastSent = lastUserNonCriticalSentAt.get(userId) || 0;
+      const lastQueuedMs = quietQueue.reduce((maxTs, q) => {
+        if (NOTIFICATION_CATALOG[q.type]?.class !== NOTIFICATION_CLASSES.UNSOLICITED) return maxTs;
+        const ts = q.queued_at ? new Date(q.queued_at).getTime() : 0;
+        return ts > maxTs ? ts : maxTs;
+      }, 0);
+      const latestPingMs = Math.max(lastSent, lastQueuedMs);
+      if (cooldownMs > 0 && latestPingMs > 0 && Date.now() - latestPingMs < cooldownMs && !catalogDef.isAnchor) {
         return null;
       }
 
-      // Count today's unsolicited notifications
+      // Count today's unsolicited notifications (DB + already queued for today)
       const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-      const { dateStr: todayLocal } = getLocalTimeParts(userTz);
       const { data: recentRows } = await supabase
         .from('notifications')
         .select('type, created_at, data')
@@ -750,6 +821,14 @@ const createNotification = async (userId, type, title, body, data = {}, options 
         }
       });
 
+      quietQueue.forEach((q) => {
+        const qDef = NOTIFICATION_CATALOG[q.type];
+        if (qDef?.class === NOTIFICATION_CLASSES.UNSOLICITED) {
+          unsolicitedToday += 1;
+          if (qDef.isAnchor) anchorsFiredToday += 1;
+        }
+      });
+
       const plannedAnchors = (rules.daily_love_fact_enabled ? 1 : 0) + (rules.evening_play_nudge_enabled ? 1 : 0);
       const remainingAnchors = Math.max(0, plannedAnchors - anchorsFiredToday);
       const cap = Number(rules.unsolicited_daily_cap ?? 3);
@@ -763,7 +842,6 @@ const createNotification = async (userId, type, title, body, data = {}, options 
 
     if (notifClass === NOTIFICATION_CLASSES.MILESTONE && catalogDef.specialEmotional) {
       const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-      const { dateStr: todayLocal } = getLocalTimeParts(userTz);
       const { data: recentMilestones } = await supabase
         .from('notifications')
         .select('type, created_at')
@@ -773,11 +851,16 @@ const createNotification = async (userId, type, title, body, data = {}, options 
 
       const specialToday = (recentMilestones || []).filter(
         (r) => getLocalTimeParts(userTz, new Date(r.created_at)).dateStr === todayLocal
-      ).length;
+      ).length + quietQueue.filter((q) => ['TOP_COUPLES_TIER', 'MONTHLY_JOURNEY'].includes(q.type)).length;
 
       if (specialToday >= Number(rules.milestone_special_daily_cap ?? 1)) {
         return null;
       }
+    }
+
+    // 4. Quiet Hours (11 PM - 8 AM local time) -> Queue for 8:00 AM delivery (deduped)
+    if (!options?.skipQuietHours && isInQuietHours(rules, userTz)) {
+      return queueForQuietHours(userId, type, resolvedTitle, resolvedBody, data);
     }
 
     // 5. Bundling Engine (Solo fires immediately; Mergeable buffers 60-90s)
