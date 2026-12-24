@@ -760,9 +760,17 @@ const createNotification = async (userId, type, title, body, data = {}, options 
       resolvedBody = catalogDef.phrases[0];
     }
 
-    // Bypass caps/quiet/bundling for Admin, Time-Critical, and forced sends
+    // Bypass caps/quiet/bundling for Admin, Time-Critical, and forced sends.
+    // Action notifications (partner just sent/accepted/completed a card, etc.)
+    // must reach the phone instantly too — bundling (75s) or the 11PM-8AM
+    // quiet queue made them feel like they never arrived ("not working"),
+    // while daily anchors (solo) arrived normally. Bypass quiet+bundle for
+    // ACTIVE_PLAY so mergeable card actions deliver immediately, untouched.
     if (isAdminOrForced || notifClass === NOTIFICATION_CLASSES.TIME_CRITICAL) {
       return deliverNotificationImmediate(userId, type, resolvedTitle, resolvedBody, data, options);
+    }
+    if (notifClass === NOTIFICATION_CLASSES.ACTIVE_PLAY && !options?.exactBody) {
+      return deliverNotificationImmediate(userId, type, resolvedTitle, resolvedBody, data, { ...options, skipDedup: true });
     }
 
     // Fetch user timezone, preferences & quiet queue
